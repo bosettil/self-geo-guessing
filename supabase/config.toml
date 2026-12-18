@@ -1,0 +1,5 @@
+project_id = "self-geo-guessing"
+
+[functions.api]
+# Players have no Supabase accounts; the game checks its own player tokens.
+verify_jwt = false

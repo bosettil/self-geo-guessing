@@ -1,0 +1,9 @@
+// Only for testing on your computer (npm run dev): serves public/ and the game server
+// with a local SQLite database. The real game runs on GitHub Pages + Supabase.
+{
+  "name": "self-geo-guessing-local",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "self-geo-guessing", "database_id": "local-only" }]
+}

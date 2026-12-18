@@ -1,0 +1,65 @@
+-- Self Geo Guessing database (Supabase Postgres; also used for local tests with SQLite)
+CREATE TABLE IF NOT EXISTS groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  tz TEXT NOT NULL,            -- creator's time zone; the day turns at midnight here
+  join_code TEXT NOT NULL UNIQUE,
+  start_date TEXT NOT NULL,    -- YYYY-MM-DD in tz, day 1
+  created_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS members (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES groups(id),
+  name TEXT NOT NULL,
+  token TEXT NOT NULL UNIQUE,  -- secret kept on the phone, no accounts
+  color INTEGER NOT NULL,
+  joined_date TEXT NOT NULL,   -- YYYY-MM-DD in the group's tz
+  created_at DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX IF NOT EXISTS members_group ON members(group_id);
+
+-- The answers. Never sent to a player before their own guess is saved.
+CREATE TABLE IF NOT EXISTS rounds (
+  group_id TEXT NOT NULL,
+  date TEXT NOT NULL,
+  idx INTEGER NOT NULL,        -- 0..4
+  image_id TEXT NOT NULL,
+  lat DOUBLE PRECISION NOT NULL,
+  lng DOUBLE PRECISION NOT NULL,
+  place TEXT NOT NULL,
+  country TEXT NOT NULL,
+  PRIMARY KEY (group_id, date, idx)
+);
+
+CREATE TABLE IF NOT EXISTS guesses (
+  member_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  date TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  started_at DOUBLE PRECISION NOT NULL, -- ms, set by the server when the round is first shown
+  guessed_at DOUBLE PRECISION,          -- null while the round is open
+  lat DOUBLE PRECISION,                    -- null: no pin placed
+  lng DOUBLE PRECISION,
+  distance_km DOUBLE PRECISION,
+  points INTEGER,
+  seconds DOUBLE PRECISION,
+  PRIMARY KEY (member_id, date, idx)
+);
+CREATE INDEX IF NOT EXISTS guesses_day ON guesses(group_id, date);
+
+-- Days whose results are open to the whole group (everyone required has finished).
+CREATE TABLE IF NOT EXISTS days (
+  group_id TEXT NOT NULL,
+  date TEXT NOT NULL,
+  revealed_at DOUBLE PRECISION NOT NULL,
+  PRIMARY KEY (group_id, date)
+);
+
+-- Nobody reads these tables directly: only the game server (service role) does.
+-- RLS on with no policies blocks Supabase's public API from them.
+ALTER TABLE groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rounds ENABLE ROW LEVEL SECURITY;
+ALTER TABLE guesses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE days ENABLE ROW LEVEL SECURITY;

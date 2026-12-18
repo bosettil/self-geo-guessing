@@ -1,0 +1,19 @@
+{
+  "name": "self-geo-guessing",
+  "version": "1.0.0",
+  "description": "Self Geo Guessing: a daily street view guessing game for a few friends",
+  "scripts": {
+    "dev": "wrangler d1 execute self-geo-guessing --local --file=schema.sql && wrangler dev",
+    "deploy-server": "supabase functions deploy api --no-verify-jwt --use-api"
+  },
+  "devDependencies": {
+    "supabase": "^2.122.1",
+    "wrangler": "^4.176.0"
+  },
+  "dependencies": {
+    "leaflet": "^1.9.4",
+    "mapillary-js": "^4.1.2"
+  },
+  "private": true,
+  "type": "module"
+}

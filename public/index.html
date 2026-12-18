@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#13201b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Geo Guessing">
+  <title>Self Geo Guessing</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="vendor/leaflet.css">
+  <link rel="stylesheet" href="vendor/mapillary.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app" aria-live="polite"></main>
+
+  <section id="play" hidden>
+    <div id="pano"></div>
+    <div id="mock-pano" hidden><div><b>Test picture</b><span>No Mapillary token yet, so this round is a placeholder.</span><span id="mock-hint"></span></div></div>
+    <header class="play-top">
+      <div class="play-meta"><span id="play-round">Round 1 / 5</span><span id="play-day">Day 1</span><span id="play-secs">60</span></div>
+      <div class="timer"><div id="timer-bar"></div></div>
+    </header>
+    <div id="sheet" class="sheet">
+      <button id="sheet-handle" class="sheet-handle" type="button"><span></span><b id="sheet-label">Open map</b></button>
+      <div id="guess-map" class="map"></div>
+      <div class="sheet-actions">
+        <button id="guess-btn" class="btn primary big" type="button" disabled>Tap the map to place your pin</button>
+      </div>
+    </div>
+  </section>
+
+  <script src="config.js"></script>
+  <script src="vendor/leaflet.js"></script>
+  <script src="vendor/mapillary.js" defer></script>
+  <script src="app.js" type="module"></script>
+</body>
+</html>
