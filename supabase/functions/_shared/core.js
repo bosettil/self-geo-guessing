@@ -6,7 +6,8 @@ import { PLACES } from "./places.js";
 const ROUNDS = 5;
 const ROUND_MS = 60_000;
 const GRACE_MS = 5_000;      // network slack before a guess counts as late
-const MAX_MEMBERS = 4;
+const MIN_PLAYERS = 2;
+const MAX_PLAYERS = 8;
 const SCALE_KM = 2000;       // points = 1000 * e^(-d / s)
 const PERFECT_KM = 20;       // 1% of s: full 1,000 points
 const MAX_FETCHES = 30;      // Mapillary calls per request (Workers free plan allows 50 subrequests)
@@ -50,6 +51,7 @@ async function route(req, env, url, path) {
   if (p === "/api/guess" && m === "POST") return guess(req, env, me);
   if (p === "/api/day" && m === "GET") return day(env, me, url.searchParams.get("date"));
   if (p === "/api/standings" && m === "GET") return standings(env, me);
+  if (p === "/api/players" && m === "POST") return setPlayers(req, env, me);
   throw new HttpError(404, "Not found");
 }
 
@@ -81,23 +83,28 @@ async function auth(req, env) {
   const token = req.headers.get("x-player-token") || "";
   if (!token) throw new HttpError(401, "Not signed in");
   const me = await env.DB.prepare(
-    `SELECT m.id, m.name, m.color, m.joined_date, m.token, g.id AS group_id, g.name AS group_name, g.tz, g.join_code, g.start_date
+    `SELECT m.id, m.name, m.color, m.token, g.id AS group_id, g.name AS group_name, g.join_code, g.players,
+            (SELECT m2.id FROM members m2 WHERE m2.group_id = g.id ORDER BY m2.created_at LIMIT 1) AS creator_id
      FROM members m JOIN groups g ON g.id = m.group_id WHERE m.token = ?`
   ).bind(token).first();
   if (!me) throw new HttpError(401, "This link is not valid any more");
   return me;
 }
 
-// ---------- groups ----------
+const clampPlayers = (n) => Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, Math.round(Number(n)) || 0));
+
+// ---------- sessions (stored as "groups") ----------
 async function createGroup(req, env) {
   const b = await body(req);
   const groupName = cleanName(b.groupName, 40), name = cleanName(b.name, 20);
+  const players = clampPlayers(b.players);
   const tz = validTz(b.tz) ? b.tz : "UTC";
-  if (!groupName || !name) throw new HttpError(400, "Pick a group name and your name.");
+  if (!groupName || !name) throw new HttpError(400, "Pick a session name and your name.");
+  if (!players) throw new HttpError(400, `Pick ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
   const gid = rid(9), mid = rid(9), token = rid(24), code = joinCode(), now = Date.now(), today = todayIn(tz);
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO groups (id,name,tz,join_code,start_date,created_at) VALUES (?,?,?,?,?,?)")
-      .bind(gid, groupName, tz, code, today, now),
+    env.DB.prepare("INSERT INTO groups (id,name,tz,join_code,start_date,created_at,players) VALUES (?,?,?,?,?,?,?)")
+      .bind(gid, groupName, tz, code, today, now, players),
     env.DB.prepare("INSERT INTO members (id,group_id,name,token,color,joined_date,created_at) VALUES (?,?,?,?,?,?,?)")
       .bind(mid, gid, name, token, 0, today, now),
   ]);
@@ -105,10 +112,10 @@ async function createGroup(req, env) {
 }
 
 async function joinInfo(env, code) {
-  const g = await env.DB.prepare("SELECT id, name FROM groups WHERE join_code = ?").bind(String(code || "").toUpperCase()).first();
-  if (!g) throw new HttpError(404, "This invite link doesn't match any group.");
+  const g = await env.DB.prepare("SELECT id, name, players FROM groups WHERE join_code = ?").bind(String(code || "").toUpperCase()).first();
+  if (!g) throw new HttpError(404, "This invite link doesn't match any session.");
   const { results } = await env.DB.prepare("SELECT name FROM members WHERE group_id = ? ORDER BY created_at").bind(g.id).all();
-  return json({ groupName: g.name, members: results.map((r) => r.name), full: results.length >= MAX_MEMBERS });
+  return json({ groupName: g.name, players: g.players, members: results.map((r) => r.name), full: results.length >= g.players });
 }
 
 async function join(req, env) {
@@ -116,11 +123,11 @@ async function join(req, env) {
   const name = cleanName(b.name, 20);
   if (!name) throw new HttpError(400, "Type your name.");
   const g = await env.DB.prepare("SELECT * FROM groups WHERE join_code = ?").bind(String(b.code || "").toUpperCase()).first();
-  if (!g) throw new HttpError(404, "This invite link doesn't match any group.");
+  if (!g) throw new HttpError(404, "This invite link doesn't match any session.");
   const { results } = await env.DB.prepare("SELECT name, color FROM members WHERE group_id = ?").bind(g.id).all();
-  if (results.length >= MAX_MEMBERS) throw new HttpError(409, `This group is full (${MAX_MEMBERS} players).`);
+  if (results.length >= g.players) throw new HttpError(409, `This session is full (${g.players} players).`);
   if (results.some((r) => r.name.toLowerCase() === name.toLowerCase()))
-    throw new HttpError(409, "Someone in the group already has that name. If it's you, open your own link instead.");
+    throw new HttpError(409, "Someone in this session already has that name. If it's you, open your own link instead.");
   const used = new Set(results.map((r) => r.color));
   let color = 0; while (used.has(color)) color++;
   const token = rid(24);
@@ -129,50 +136,66 @@ async function join(req, env) {
   return json({ token });
 }
 
-// ---------- day bookkeeping ----------
-async function loadGroup(env, me) {
-  const [members, done, revealed] = await env.DB.batch([
-    env.DB.prepare("SELECT id, name, color, joined_date FROM members WHERE group_id = ? ORDER BY created_at").bind(me.group_id),
-    env.DB.prepare("SELECT member_id, date, CAST(COUNT(*) AS INTEGER) AS n FROM guesses WHERE group_id = ? AND guessed_at IS NOT NULL GROUP BY member_id, date").bind(me.group_id),
-    env.DB.prepare("SELECT date FROM days WHERE group_id = ?").bind(me.group_id),
-  ]);
-  const finished = new Set(done.results.filter((r) => r.n >= ROUNDS).map((r) => r.member_id + "|" + r.date));
-  return { members: members.results, finished, revealed: new Set(revealed.results.map((r) => r.date)) };
+// The creator can change the number of players, e.g. when someone never joins.
+async function setPlayers(req, env, me) {
+  if (me.id !== me.creator_id) throw new HttpError(403, "Only the person who started the session can change this.");
+  const players = clampPlayers((await body(req)).players);
+  const n = (await env.DB.prepare("SELECT CAST(COUNT(*) AS INTEGER) AS n FROM members WHERE group_id = ?").bind(me.group_id).first()).n;
+  if (!players || players < n) throw new HttpError(400, `Pick between ${Math.max(n, MIN_PLAYERS)} and ${MAX_PLAYERS}.`);
+  await env.DB.prepare("UPDATE groups SET players = ? WHERE id = ?").bind(players, me.group_id).run();
+  return json({ players });
 }
 
-// A day is for everyone who had joined by that date. It reveals once they have all finished,
-// and stays revealed after that, even if someone joins later.
-async function dayInfo(env, me, g, date) {
-  const required = g.members.filter((m) => m.joined_date <= date);
-  const playedBy = required.filter((m) => g.finished.has(m.id + "|" + date));
-  let revealed = g.revealed.has(date);
-  if (!revealed && required.length && playedBy.length === required.length) {
-    await env.DB.prepare("INSERT INTO days (group_id, date, revealed_at) VALUES (?,?,?) ON CONFLICT DO NOTHING").bind(me.group_id, date, Date.now()).run();
-    g.revealed.add(date);
-    revealed = true;
+// ---------- challenges ----------
+// A session plays one challenge (5 places) at a time. When every player has finished it, it is
+// revealed and the next challenge opens. Challenges are stored under a key "0001", "0002", …
+// (in the column named date, from the first version, which had one challenge per calendar day).
+const keyOf = (n) => String(n).padStart(4, "0");
+
+async function loadGroup(env, me) {
+  const [members, done, revealed] = await env.DB.batch([
+    env.DB.prepare("SELECT id, name, color FROM members WHERE group_id = ? ORDER BY created_at").bind(me.group_id),
+    env.DB.prepare("SELECT member_id, date, CAST(COUNT(*) AS INTEGER) AS n FROM guesses WHERE group_id = ? AND guessed_at IS NOT NULL GROUP BY member_id, date").bind(me.group_id),
+    env.DB.prepare("SELECT date FROM days WHERE group_id = ? ORDER BY date").bind(me.group_id),
+  ]);
+  const finished = new Set(done.results.filter((r) => r.n >= ROUNDS).map((r) => r.member_id + "|" + r.date));
+  const g = { members: members.results, finished, revealed: revealed.results.map((r) => r.date) };
+  // The open challenge is the first one not yet revealed. Reveal it if everyone is done
+  // (this also catches a lowered player count), then the next one opens.
+  const firstOpen = () => { let n = 1; while (g.revealed.includes(keyOf(n))) n++; return keyOf(n); };
+  let cur = firstOpen();
+  while (g.members.length >= me.players && g.members.every((m) => finished.has(m.id + "|" + cur))) {
+    await env.DB.prepare("INSERT INTO days (group_id, date, revealed_at) VALUES (?,?,?) ON CONFLICT DO NOTHING").bind(me.group_id, cur, Date.now()).run();
+    g.revealed.push(cur);
+    g.revealed.sort();
+    cur = firstOpen();
   }
+  g.current = cur;
+  return g;
+}
+
+function challengeInfo(me, g, key) {
+  const revealed = g.revealed.includes(key);
+  const playedBy = g.members.filter((m) => g.finished.has(m.id + "|" + key));
   return {
-    date,
-    number: daysBetween(me.start_date, date) + 1,
+    date: key,
+    number: Number(key),
     revealed,
     playedBy: playedBy.map((m) => m.name),
-    waitingOn: required.filter((m) => !g.finished.has(m.id + "|" + date)).map((m) => m.name),
-    mine: me.joined_date > date ? "not-required" : g.finished.has(me.id + "|" + date) ? "done" : "todo",
+    waitingOn: revealed ? [] : g.members.filter((m) => !g.finished.has(m.id + "|" + key)).map((m) => m.name),
+    waitingToJoin: revealed ? 0 : Math.max(0, me.players - g.members.length),
+    mine: g.finished.has(me.id + "|" + key) ? "done" : "todo",
   };
 }
 
 async function state(env, me) {
   const g = await loadGroup(env, me);
-  const today = todayIn(me.tz);
-  const days = [];
-  for (let d = today; d >= me.start_date; d = addDays(d, -1)) days.push(await dayInfo(env, me, g, d));
   return json({
-    me: { name: me.name, color: me.color },
-    group: { name: me.group_name, tz: me.tz, joinCode: me.join_code },
+    me: { name: me.name, color: me.color, creator: me.id === me.creator_id },
+    group: { name: me.group_name, joinCode: me.join_code, players: me.players },
     members: g.members.map((m) => ({ name: m.name, color: m.color })),
-    today,
-    days,
-    toPlay: days.filter((d) => d.mine === "todo").length,
+    current: challengeInfo(me, g, g.current),
+    history: g.revealed.slice().reverse().map((k) => challengeInfo(me, g, k)),
     mapillaryToken: env.MAPILLARY_TOKEN || "mock",
     rounds: ROUNDS,
     roundSeconds: ROUND_MS / 1000,
@@ -180,40 +203,37 @@ async function state(env, me) {
 }
 
 // ---------- playing ----------
-// Returns the round this player should see now: oldest unfinished day first.
+// Returns the round this player should see now, in the session's open challenge.
 async function play(env, me) {
-  const today = todayIn(me.tz);
-  const { results: mine } = await env.DB.prepare(
-    "SELECT date, idx, started_at, guessed_at FROM guesses WHERE member_id = ? ORDER BY date, idx"
-  ).bind(me.id).all();
+  const g = await loadGroup(env, me);
+  const date = g.current;
+  const { results: rows } = await env.DB.prepare(
+    "SELECT idx, started_at, guessed_at FROM guesses WHERE member_id = ? AND date = ? ORDER BY idx"
+  ).bind(me.id, date).all();
   const timedOut = [];
-  const first = me.joined_date > me.start_date ? me.joined_date : me.start_date;
-  for (let date = first; date <= today; date = addDays(date, 1)) {
-    const rows = mine.filter((r) => r.date === date);
-    if (rows.filter((r) => r.guessed_at != null).length >= ROUNDS) continue;
+  if (rows.filter((r) => r.guessed_at != null).length >= ROUNDS) return json({ caughtUp: true, timedOut });
 
-    const rounds = await ensureDay(env, me, date);
-    if (rounds.length < ROUNDS) return json({ generating: true, found: rounds.length, date });
+  const rounds = await ensureDay(env, me, date);
+  if (rounds.length < ROUNDS) return json({ generating: true, found: rounds.length, date });
 
-    for (let idx = 0; idx < ROUNDS; idx++) {
-      const row = rows.find((r) => r.idx === idx);
-      if (row && row.guessed_at != null) continue;
-      if (row && Date.now() - row.started_at > ROUND_MS + GRACE_MS) {
-        await finishGuess(env, me, date, idx, row.started_at, null, null, rounds[idx]); // closed the app and ran out of time
-        timedOut.push(idx + 1);
-        continue;
-      }
-      return json({
-        date,
-        number: daysBetween(me.start_date, date) + 1,
-        idx,
-        imageId: rounds[idx].image_id,
-        startedAt: row ? row.started_at : null,
-        remainingMs: row ? Math.max(0, ROUND_MS - (Date.now() - row.started_at)) : ROUND_MS,
-        timedOut,
-        mock: rounds[idx].image_id.startsWith("mock:"),
-      });
+  for (let idx = 0; idx < ROUNDS; idx++) {
+    const row = rows.find((r) => r.idx === idx);
+    if (row && row.guessed_at != null) continue;
+    if (row && Date.now() - row.started_at > ROUND_MS + GRACE_MS) {
+      await finishGuess(env, me, date, idx, row.started_at, null, null, rounds[idx]); // closed the app and ran out of time
+      timedOut.push(idx + 1);
+      continue;
     }
+    return json({
+      date,
+      number: Number(date),
+      idx,
+      imageId: rounds[idx].image_id,
+      startedAt: row ? row.started_at : null,
+      remainingMs: row ? Math.max(0, ROUND_MS - (Date.now() - row.started_at)) : ROUND_MS,
+      timedOut,
+      mock: rounds[idx].image_id.startsWith("mock:"),
+    });
   }
   return json({ caughtUp: true, timedOut });
 }
@@ -262,7 +282,7 @@ async function roundResult(env, me, date, idx, round) {
     "SELECT points, seconds FROM guesses WHERE member_id=? AND date=? AND guessed_at IS NOT NULL"
   ).bind(me.id, date).all();
   return {
-    date, idx,
+    date, idx, number: Number(date),
     answer: { lat: round.lat, lng: round.lng, place: round.place, imageId: round.image_id },
     pin: row.lat == null ? null : { lat: row.lat, lng: row.lng },
     distanceKm: row.distance_km, points: row.points, seconds: row.seconds,
@@ -273,9 +293,10 @@ async function roundResult(env, me, date, idx, round) {
 
 // ---------- results ----------
 async function day(env, me, date) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new HttpError(400, "Bad date");
+  if (!/^\d{4}$/.test(date || "")) throw new HttpError(400, "Bad challenge");
   const g = await loadGroup(env, me);
-  const info = await dayInfo(env, me, g, date);
+  if (date > g.current) throw new HttpError(404, "This challenge hasn't started yet.");
+  const info = challengeInfo(me, g, date);
   const [{ results: rounds }, { results: guesses }] = await env.DB.batch([
     env.DB.prepare("SELECT idx, image_id, lat, lng, place FROM rounds WHERE group_id=? AND date=? ORDER BY idx").bind(me.group_id, date),
     env.DB.prepare(
@@ -294,6 +315,7 @@ async function day(env, me, date) {
   }
   return json({
     ...info,
+    nextOpen: info.revealed && g.current > date, // the next challenge is ready to play
     rounds: rounds.filter((r) => known.has(r.idx)).map((r) => ({ idx: r.idx, lat: r.lat, lng: r.lng, place: r.place, imageId: r.image_id })),
     guesses: visible.map(({ me: _m, ...x }) => x),
     board: Object.values(board).sort((a, b) => b.total - a.total || a.seconds - b.seconds),
@@ -301,31 +323,29 @@ async function day(env, me, date) {
 }
 
 async function standings(env, me) {
-  const today = todayIn(me.tz);
+  await loadGroup(env, me); // makes sure a just-finished challenge counts
   const { results } = await env.DB.prepare(
     `SELECT g.date, m.name, m.color, CAST(SUM(g.points) AS INTEGER) AS total, CAST(SUM(g.seconds) AS FLOAT) AS seconds
      FROM guesses g JOIN members m ON m.id = g.member_id JOIN days d ON d.group_id = g.group_id AND d.date = g.date
      WHERE g.group_id = ? AND g.guessed_at IS NOT NULL GROUP BY g.date, m.id`
   ).bind(me.group_id).all();
-  const byDate = {};
-  for (const r of results) (byDate[r.date] ||= []).push(r);
+  const byKey = {};
+  for (const r of results) (byKey[r.date] ||= []).push(r);
   const table = {};
-  const weekStart = addDays(today, -((new Date(today + "T00:00:00Z").getUTCDay() + 6) % 7)); // Monday
-  for (const [date, rows] of Object.entries(byDate)) {
+  for (const rows of Object.values(byKey)) {
     rows.sort((a, b) => b.total - a.total || a.seconds - b.seconds);
     rows.forEach((r, i) => {
-      const t = (table[r.name] ||= { name: r.name, color: r.color, total: 0, week: 0, month: 0, wins: 0, days: 0, best: 0 });
-      t.total += r.total; t.days++; t.best = Math.max(t.best, r.total);
-      if (date >= weekStart) t.week += r.total;
-      if (date.slice(0, 7) === today.slice(0, 7)) t.month += r.total;
+      const t = (table[r.name] ||= { name: r.name, color: r.color, total: 0, wins: 0, played: 0, best: 0 });
+      t.total += r.total; t.played++; t.best = Math.max(t.best, r.total);
       if (i === 0 && rows.length > 1) t.wins++;
     });
   }
-  return json({ days: Object.keys(byDate).length, table: Object.values(table).sort((a, b) => b.wins - a.wins || b.total - a.total) });
+  for (const t of Object.values(table)) t.average = Math.round(t.total / t.played);
+  return json({ challenges: Object.keys(byKey).length, table: Object.values(table).sort((a, b) => b.wins - a.wins || b.total - a.total) });
 }
 
-// ---------- the daily picker ----------
-// Picks 5 random 360° Mapillary panoramas for a day, from 5 different countries, and keeps
+// ---------- the picker ----------
+// Picks 5 random 360° Mapillary panoramas for a challenge, from 5 different countries, and keeps
 // them in D1. Runs the first time anyone in the group needs the day; if Mapillary is slow
 // to find coverage, it saves what it has and the page asks again.
 async function ensureDay(env, me, date) {

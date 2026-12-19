@@ -1,6 +1,6 @@
 # Self Geo Guessing
 
-A daily street view guessing game for 3 or 4 friends. Every day brings 5 random 360° street photos from anywhere in the world (from Mapillary). Each friend plays when it suits them, 60 seconds per place, and the day's board and maps open once the last friend has played.
+A street view guessing game for friends. Each challenge is 5 random 360° street photos from anywhere in the world (from Mapillary). Everyone in a session plays when it suits them, 60 seconds per place; once every player has finished, the board and maps open and the next 5 places start. One phone can be in many sessions (friends, family, …).
 
 Free to run, no card: the page is on **GitHub Pages**, the game server and database on **Supabase**'s free plan. No accounts for players: a phone remembers you, and your personal link gets you back in.
 
@@ -8,8 +8,8 @@ Free to run, no card: the page is on **GitHub Pages**, the game server and datab
 
 - `public/` – the phone page (plain HTML, CSS, JS; Leaflet and MapillaryJS are copied into `public/vendor/`). `public/config.js` holds the address of the game server.
 - `supabase/functions/api/` – the game server, a Supabase Edge Function.
-- `supabase/functions/_shared/core.js` – the game rules: groups and invite links, the daily picker, the 60-second clock, scoring, the reveal rule.
-- `supabase/functions/_shared/places.js` – about 200 seed towns the picker searches around for 360° photos (5 different countries a day).
+- `supabase/functions/_shared/core.js` – the game rules: sessions and invite links, the place picker, the 60-second clock, scoring, the reveal rule.
+- `supabase/functions/_shared/places.js` – about 200 seed towns the picker searches around for 360° photos (5 different countries per challenge).
 - `supabase/migrations/` – the database tables. Row level security is on with no policies, so only the game server can read them.
 - `.github/workflows/pages.yml` – publishes `public/` to GitHub Pages on every push to `main`.
 
@@ -42,6 +42,6 @@ Open http://localhost:8787. Without a Mapillary token the rounds use placeholder
 
 ## Rules in the code
 
-Points = 1000 × e^(−km / 2000), full 1,000 within 20 km; equal points go to the faster player. The day turns at midnight in the creator's time zone. Missed days pile up and are played oldest first. A day reveals once everyone who had joined by that date has played. A round's answer is only sent after your guess is saved, other players' pins only after the reveal.
+Points = 1000 × e^(−km / 2000), full 1,000 within 20 km; equal points go to the faster player. The creator sets how many players a session is for (2 to 8) and can change it later, but not below the number who joined. A challenge reveals once that many players have joined and all of them have finished it; then the next challenge opens. A round's answer is only sent after your guess is saved, other players' pins only after the reveal.
 
 Street photos © Mapillary contributors, CC BY-SA 4.0. Map © OpenStreetMap contributors.

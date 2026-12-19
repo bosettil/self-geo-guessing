@@ -110,3 +110,10 @@ table.board { width: 100%; border-collapse: collapse; font-size: 15px; }
 /* Keep Mapillary's own controls clear of our map sheet */
 #pano .mapillary-attribution-container { bottom: 70px !important; }
 #pano .mapillary-zoom-container { bottom: 110px !important; }
+
+/* sessions */
+button.card.session { display: block; width: 100%; text-align: left; cursor: pointer; font: inherit; color: inherit; }
+button.card.session:active { transform: translateY(1px); }
+.stepper { display: flex; align-items: center; gap: 16px; }
+.stepper .btn { width: 48px; font-size: 22px; padding: 0; }
+.stepper b { font-size: 26px; min-width: 2ch; text-align: center; }

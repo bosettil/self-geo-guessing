@@ -4,8 +4,9 @@ CREATE TABLE IF NOT EXISTS groups (
   name TEXT NOT NULL,
   tz TEXT NOT NULL,            -- creator's time zone; the day turns at midnight here
   join_code TEXT NOT NULL UNIQUE,
-  start_date TEXT NOT NULL,    -- YYYY-MM-DD in tz, day 1
-  created_at DOUBLE PRECISION NOT NULL
+  start_date TEXT NOT NULL,    -- YYYY-MM-DD in tz, when the session started
+  created_at DOUBLE PRECISION NOT NULL,
+  players INTEGER NOT NULL DEFAULT 4  -- how many people the session is for
 );
 
 CREATE TABLE IF NOT EXISTS members (
@@ -22,7 +23,7 @@ CREATE INDEX IF NOT EXISTS members_group ON members(group_id);
 -- The answers. Never sent to a player before their own guess is saved.
 CREATE TABLE IF NOT EXISTS rounds (
   group_id TEXT NOT NULL,
-  date TEXT NOT NULL,
+  date TEXT NOT NULL,          -- challenge key: 0001, 0002, …
   idx INTEGER NOT NULL,        -- 0..4
   image_id TEXT NOT NULL,
   lat DOUBLE PRECISION NOT NULL,
@@ -48,7 +49,7 @@ CREATE TABLE IF NOT EXISTS guesses (
 );
 CREATE INDEX IF NOT EXISTS guesses_day ON guesses(group_id, date);
 
--- Days whose results are open to the whole group (everyone required has finished).
+-- Challenges whose results are open to the whole group (everyone required has finished).
 CREATE TABLE IF NOT EXISTS days (
   group_id TEXT NOT NULL,
   date TEXT NOT NULL,

@@ -7,16 +7,28 @@ const fmtPts = (n) => Number(n || 0).toLocaleString();
 const fmtSecs = (s) => `${Math.round(s ?? 0)} s`;
 const fmtDate = (d) => new Date(d + "T12:00:00Z").toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
 
-const TOKEN_KEY = "sgg.token";
-let token = localStorage.getItem(TOKEN_KEY);
-let S = null; // last /api/state
+// One phone can be in many sessions. Each session gives this phone a secret player token.
+const SESSIONS_KEY = "sgg.sessions", NAME_KEY = "sgg.name";
+let sessions = JSON.parse(localStorage.getItem(SESSIONS_KEY) || "[]"); // [{ token, name }]
+if (localStorage.getItem("sgg.token")) { // from the first version, one session per phone
+  sessions.push({ token: localStorage.getItem("sgg.token"), name: "" });
+  localStorage.removeItem("sgg.token");
+}
+const saveSessions = () => localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+saveSessions();
+function addSession(t, name = "") {
+  if (!sessions.some((x) => x.token === t)) sessions.unshift({ token: t, name });
+  saveSessions();
+}
+let token = null; // the session on screen
+let S = null;     // its last /api/state
 
 // ---------- api ----------
 const API = (window.SGG_CONFIG?.api || "/api").replace(/\/$/, "");
-async function api(path, data) {
+async function api(path, data, tok = token) {
   const res = await fetch(API + "/" + path, {
     method: data === undefined ? "GET" : "POST",
-    headers: { "content-type": "application/json", ...(token ? { "x-player-token": token } : {}) },
+    headers: { "content-type": "application/json", ...(tok ? { "x-player-token": tok } : {}) },
     body: data === undefined ? undefined : JSON.stringify(data),
   });
   const out = await res.json().catch(() => ({}));
@@ -44,35 +56,84 @@ const loading = (msg = "Loading…") => { app.innerHTML = `<div class="spinner">
 // ---------- start-up ----------
 async function boot() {
   const h = new URLSearchParams(location.hash.slice(1));
-  if (h.get("me")) { token = h.get("me"); localStorage.setItem(TOKEN_KEY, token); }
-  const join = h.get("join");
   if (location.hash) history.replaceState(null, "", location.pathname);
-  if (join && !token) return showJoin(join);
-  if (join && token) toast("You're already in a group on this phone.");
-  if (!token) return showWelcome();
-  return showHome();
+  if (h.get("me")) { addSession(h.get("me")); return openSession(h.get("me")); }
+  if (h.get("join")) return showJoin(h.get("join"));
+  return showSessions();
 }
 
-function showWelcome() {
+// ---------- all sessions ----------
+async function showSessions() {
+  closePlay();
+  token = null; S = null;
+  if (!sessions.length) return showNewSession(true);
+  loading();
+  const states = await Promise.all(sessions.map((x) => api("state", undefined, x.token).catch((e) => ({ error: e }))));
+  // drop sessions whose link no longer works
+  states.forEach((st, i) => { if (st.error?.status === 401) sessions[i].dead = true; });
+  const live = sessions.map((x, i) => ({ ...x, st: states[i] })).filter((x) => !x.dead);
+  sessions = sessions.filter((x) => !x.dead);
+  live.forEach((x) => { if (x.st.group) { x.name = x.st.group.name; sessions.find((y) => y.token === x.token).name = x.name; } });
+  saveSessions();
+  const order = (x) => (!x.st.current ? 2 : x.st.current.mine === "todo" ? 0 : 1); // your turn first
+  live.sort((a, b) => order(a) - order(b));
+  const card = (x) => {
+    if (!x.st.group) return `<div class="card"><h3>${esc(x.name || "Session")}</h3><p class="muted small">Couldn't load it right now.</p></div>`;
+    const st = x.st, c = st.current;
+    const status = c.mine === "todo" ? `<span class="chip todo">Your turn</span>` : `<span class="chip">Waiting</span>`;
+    const sub = c.mine === "todo"
+      ? `Challenge ${c.number} is ready to play`
+      : waitingText(c);
+    return `<button class="card session" data-token="${esc(x.token)}">
+      <div class="row between"><h3>${esc(st.group.name)}</h3>${status}</div>
+      <div class="row wrap small" style="gap:10px">${st.members.map((m) => `<span class="row" style="gap:5px"><span class="dot c${m.color}"></span>${esc(m.name)}</span>`).join("")}${st.members.length < st.group.players ? `<span class="muted">+${st.group.players - st.members.length} invited</span>` : ""}</div>
+      <p class="small muted" style="margin:8px 0 0">${esc(sub)}${st.history.length ? ` · ${st.history.length} finished` : ""}</p>
+    </button>`;
+  };
   app.innerHTML = `${brand}
-    <h1>Five places a day, guessed with friends.</h1>
-    <p class="muted">Every day brings 5 random street views from anywhere in the world. Each of you plays when it suits you, and everyone sees the results once the last friend has guessed.</p>
+    <div class="row between"><h1>Your sessions</h1></div>
+    <button class="btn primary big" id="new" style="margin:10px 0 4px">+ New session</button>
+    ${live.map(card).join("")}
+    <p class="small muted" style="margin-top:18px">Street photos © Mapillary contributors (CC BY-SA). Maps © OpenStreetMap contributors.</p>`;
+  $("#new").onclick = () => showNewSession(false);
+  for (const b of app.querySelectorAll("[data-token]")) b.onclick = () => openSession(b.dataset.token);
+}
+
+function waitingText(c) {
+  const parts = [];
+  if (c.waitingOn.length) parts.push(`Waiting for ${c.waitingOn.join(", ")}`);
+  if (c.waitingToJoin) parts.push(`${c.waitingToJoin} ${c.waitingToJoin === 1 ? "player hasn't" : "players haven't"} joined yet`);
+  return parts.join(" · ") || "Opening the results…";
+}
+
+function showNewSession(first) {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  app.innerHTML = `${brand}
+    ${first ? `<h1>Five places, guessed with friends.</h1>
+    <p class="muted">Each round shows 5 random street views from anywhere in the world. Everyone plays when it suits them, and once all players are done the results open and the next 5 places start.</p>` : `<h1>New session</h1><p class="muted">For example one with a friend, one with your family.</p>`}
     <form class="card" id="f">
-      <h3>Start a group</h3>
-      <label for="gname">Group name</label><input id="gname" type="text" maxlength="40" placeholder="The Wanderers" required>
-      <label for="name">Your name</label><input id="name" type="text" maxlength="20" placeholder="Luca" required autocomplete="nickname">
-      <p class="small muted" style="margin-top:12px">The day changes at midnight where you are now (${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}).</p>
-      <button class="btn primary big" style="margin-top:6px">Create group</button>
+      <label for="gname">Session name</label><input id="gname" type="text" maxlength="40" placeholder="Family" required>
+      <label for="name">Your name</label><input id="name" type="text" maxlength="20" placeholder="Luca" required autocomplete="nickname" value="${esc(localStorage.getItem(NAME_KEY) || "")}">
+      <label>Players, you included</label>
+      <div class="stepper"><button type="button" class="btn" id="minus" aria-label="Fewer">−</button><b id="pcount">2</b><button type="button" class="btn" id="plus" aria-label="More">+</button></div>
+      <p class="small muted" style="margin-top:8px">The next 5 places start once all of them have played.</p>
+      <button class="btn primary big" style="margin-top:6px" id="create">Create session</button>
       <div class="error" id="err"></div>
     </form>
-    <p class="small muted center">Got an invite? Open the link your friend sent you.</p>`;
+    ${first ? `<p class="small muted center">Got an invite? Open the link your friend sent you.</p>` : `<button class="btn" id="back">Back</button>`}`;
+  let players = 2;
+  const show = () => { $("#pcount").textContent = players; };
+  $("#minus").onclick = () => { players = Math.max(2, players - 1); show(); };
+  $("#plus").onclick = () => { players = Math.min(8, players + 1); show(); };
+  $("#back")?.addEventListener("click", showSessions);
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
-    const btn = $("#f button"); btn.disabled = true;
+    const btn = $("#create"); btn.disabled = true;
     try {
-      const r = await api("groups", { groupName: $("#gname").value, name: $("#name").value, tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
-      token = r.token; localStorage.setItem(TOKEN_KEY, token);
-      showHome({ justCreated: true });
+      const r = await api("groups", { groupName: $("#gname").value, name: $("#name").value, players, tz }, null);
+      localStorage.setItem(NAME_KEY, $("#name").value.trim());
+      addSession(r.token, $("#gname").value.trim());
+      openSession(r.token, { justCreated: true });
     } catch (err) { $("#err").textContent = err.message; btn.disabled = false; }
   };
 }
@@ -80,92 +141,111 @@ function showWelcome() {
 async function showJoin(code) {
   loading();
   let info;
-  try { info = await api("join-info?code=" + encodeURIComponent(code)); }
-  catch (e) { app.innerHTML = `${brand}<h1>Hmm.</h1><p>${esc(e.message)}</p><button class="btn" id="new">Start your own group</button>`; $("#new").onclick = showWelcome; return; }
-  if (info.full) { app.innerHTML = `${brand}<h1>${esc(info.groupName)} is full</h1><p class="muted">A group has at most 4 players: ${esc(info.members.join(", "))}.</p>`; return; }
+  try { info = await api("join-info?code=" + encodeURIComponent(code), undefined, null); }
+  catch (e) { app.innerHTML = `${brand}<h1>Hmm.</h1><p>${esc(e.message)}</p><button class="btn" id="new">Go to your sessions</button>`; $("#new").onclick = showSessions; return; }
+  if (info.full) { app.innerHTML = `${brand}<h1>${esc(info.groupName)} is full</h1><p class="muted">This session is for ${info.players} players: ${esc(info.members.join(", "))}.</p><button class="btn" id="new">Go to your sessions</button>`; $("#new").onclick = showSessions; return; }
   app.innerHTML = `${brand}
     <h1>Join ${esc(info.groupName)}</h1>
-    <p class="muted">Playing already: ${esc(info.members.join(", "))}</p>
+    <p class="muted">${esc(info.members.join(", "))} invited you. A session for ${info.players} players.</p>
     <form class="card" id="f">
-      <label for="name">Your name</label><input id="name" type="text" maxlength="20" required autocomplete="nickname">
+      <label for="name">Your name</label><input id="name" type="text" maxlength="20" required autocomplete="nickname" value="${esc(localStorage.getItem(NAME_KEY) || "")}">
       <button class="btn primary big" style="margin-top:14px">Join</button>
       <div class="error" id="err"></div>
       <p class="small muted" style="margin:12px 0 0">No account or password. This phone remembers you.</p>
-    </form>`;
+    </form>
+    ${sessions.length ? `<button class="btn" id="back">Go to your sessions instead</button>` : ""}`;
+  $("#back")?.addEventListener("click", showSessions);
   $("#name").focus();
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
     const btn = $("#f button"); btn.disabled = true;
     try {
-      const r = await api("join", { code, name: $("#name").value });
-      token = r.token; localStorage.setItem(TOKEN_KEY, token);
-      showHome();
+      const r = await api("join", { code, name: $("#name").value }, null);
+      localStorage.setItem(NAME_KEY, $("#name").value.trim());
+      addSession(r.token, info.groupName);
+      openSession(r.token);
     } catch (err) { $("#err").textContent = err.message; btn.disabled = false; }
   };
 }
 
-// ---------- home ----------
+// ---------- one session ----------
 const HOME = location.origin + location.pathname.replace(/index\.html$/, "");
 const inviteUrl = () => `${HOME}#join=${S.group.joinCode}`;
 const myUrl = () => `${HOME}#me=${token}`;
 
+function openSession(t, opts) { token = t; S = null; return showHome(opts); }
+
 async function showHome(opts = {}) {
   closePlay();
+  if (!token) return showSessions();
   if (!S) loading();
   try { S = await api("state"); }
   catch (e) {
-    if (e.status === 401) { localStorage.removeItem(TOKEN_KEY); token = null; return showWelcome(); }
+    if (e.status === 401) { sessions = sessions.filter((x) => x.token !== token); saveSessions(); toast(e.message); return showSessions(); }
     app.innerHTML = `${brand}<p class="error">${esc(e.message)}</p><button class="btn" id="retry">Try again</button>`;
     $("#retry").onclick = () => showHome(opts); return;
   }
-  const today = S.days[0];
-  const oldest = [...S.days].reverse().find((d) => d.mine === "todo");
-  const full = S.members.length >= 4;
+  const c = S.current;
+  const missing = S.group.players - S.members.length;
   let hero;
-  if (oldest) {
-    const behind = S.toPlay > 1 ? `<p class="muted">You have ${S.toPlay} days waiting. They go oldest first.</p>` : "";
+  if (c.mine === "todo") {
     hero = `<div class="card hero stack">
-      <div class="row between"><h3>Day ${oldest.number}${oldest.date === S.today ? " · today" : ` · ${esc(fmtDate(oldest.date))}`}</h3><span class="chip todo">To play</span></div>
-      ${behind}
+      <div class="row between"><h3>Challenge ${c.number}</h3><span class="chip todo">Your turn</span></div>
       <p class="small muted">${S.rounds} places, ${S.roundSeconds} seconds each. Once a place is on screen its clock runs, even if you close the app.</p>
+      ${missing > 0 ? `<p class="small muted">You can play now. The results open once everyone has joined and played.</p>` : ""}
       <button class="btn primary big" id="playbtn">Play</button></div>`;
   } else {
-    hero = `<div class="card hero"><h3>You're all caught up</h3><p class="muted" style="margin:0">Day ${today.number + 1} arrives at midnight (${esc(S.group.tz)}).</p></div>`;
+    hero = `<div class="card hero stack">
+      <div class="row between"><h3>Challenge ${c.number}</h3><span class="chip done">You're done</span></div>
+      <p class="muted" style="margin:0">${esc(waitingText(c))}. The results and the next 5 places open once everyone has played.</p>
+      <div class="row wrap"><button class="btn" id="mine">Your rounds</button><button class="btn primary" id="nudge">Nudge</button></div></div>`;
   }
-  const dayRows = S.days.slice(0, 30).map((d) => {
-    let right;
-    if (d.revealed) right = `<button class="btn primary" data-day="${d.date}">Results</button>`;
-    else if (d.mine === "done") right = `<button class="btn" data-day="${d.date}">Waiting</button>`;
-    else right = `<span class="chip todo">To play</span>`;
-    const others = d.waitingOn.map((n) => (n === S.me.name ? "you" : n));
-    const sub = d.revealed ? "Revealed" : others.length ? `Waiting on ${others.join(", ")}` : "";
-    return `<div class="day"><div><div class="when">Day ${d.number} <span class="muted small">${esc(fmtDate(d.date))}</span></div><div class="small muted">${esc(sub)}</div></div>${right}</div>`;
-  }).join("");
+  const rows = S.history.map((d) =>
+    `<div class="day"><div><div class="when">Challenge ${d.number}</div><div class="small muted">Everyone played</div></div><button class="btn primary" data-day="${d.date}">Results</button></div>`).join("");
   app.innerHTML = `${brand}
-    <div class="topline"><h1>${esc(S.group.name)}</h1></div>
-    <div class="row wrap small">${S.members.map((m) => `<span class="row" style="gap:6px"><span class="dot c${m.color}"></span>${esc(m.name)}</span>`).join("")}</div>
-    ${opts.justCreated ? `<div class="card stack"><h3>Invite your friends</h3><p class="muted small">Send this link to your group chat. Up to 3 friends can join.</p><button class="btn primary" id="invite2">Share invite link</button></div>` : ""}
+    <button class="btn ghost" id="all" style="margin:-4px 0 4px -6px;min-height:36px;padding:6px 8px">← All sessions</button>
+    <h1>${esc(S.group.name)}</h1>
+    <div class="row wrap small">${S.members.map((m) => `<span class="row" style="gap:6px"><span class="dot c${m.color}"></span>${esc(m.name)}</span>`).join("")}
+      <span class="muted">${S.members.length} of ${S.group.players} joined</span></div>
+    ${missing > 0 ? `<div class="card stack"><h3>${opts.justCreated ? "Invite your players" : `Waiting for ${missing} more ${missing === 1 ? "player" : "players"}`}</h3><p class="muted small">Send the invite link to ${missing === 1 ? "the person" : `the ${missing} people`} you want to play with.</p><button class="btn primary" id="invite">Share invite link</button></div>` : ""}
     ${hero}
-    <h2>Days</h2>
-    <div class="card" style="padding-top:4px;padding-bottom:4px">${dayRows}</div>
+    ${rows ? `<h2>Finished</h2><div class="card" style="padding-top:4px;padding-bottom:4px">${rows}</div>` : ""}
     <div class="row wrap" style="margin-top:16px">
-      <button class="btn" id="standings">Standings</button>
-      ${full ? "" : `<button class="btn" id="invite">Invite friends</button>`}
+      <button class="btn" id="standings">Scoreboard</button>
+      ${S.me.creator ? `<button class="btn" id="players">Players: ${S.group.players}</button>` : ""}
       <button class="btn ghost" id="mylink">My link</button>
-    </div>
-    <p class="small muted" style="margin-top:18px">Street photos © Mapillary contributors (CC BY-SA). Maps © OpenStreetMap contributors.</p>`;
+    </div>`;
+  $("#all").onclick = showSessions;
   $("#playbtn")?.addEventListener("click", startPlaying);
+  $("#mine")?.addEventListener("click", () => showDay(c.date));
+  $("#nudge")?.addEventListener("click", () => share(`Self Geo Guessing, ${S.group.name}: challenge ${c.number} is waiting for you!`, HOME));
   for (const b of app.querySelectorAll("[data-day]")) b.onclick = () => showDay(b.dataset.day);
   $("#standings").onclick = showStandings;
-  const inv = () => share(`Join "${S.group.name}" on Self Geo Guessing: 5 places a day, play whenever you like.`, inviteUrl());
-  $("#invite")?.addEventListener("click", inv);
-  $("#invite2")?.addEventListener("click", inv);
+  $("#invite")?.addEventListener("click", () => share(`Join "${S.group.name}" on Self Geo Guessing: 5 places to guess, play whenever you like.`, inviteUrl()));
+  $("#players")?.addEventListener("click", showPlayers);
   $("#mylink").onclick = showMyLink;
+}
+
+function showPlayers() {
+  let n = S.group.players;
+  const min = Math.max(2, S.members.length);
+  app.innerHTML = `${brand}<h1>Players</h1>
+    <p class="muted">How many people this session is for, you included. Results open once all of them have played. ${S.members.length} have joined so far, so you can't go below ${min}.</p>
+    <div class="card"><div class="stepper"><button type="button" class="btn" id="minus">−</button><b id="pcount">${n}</b><button type="button" class="btn" id="plus">+</button></div>
+    <button class="btn primary big" id="save" style="margin-top:14px">Save</button><div class="error" id="err"></div></div>
+    <button class="btn" id="back">Back</button>`;
+  const show = () => { $("#pcount").textContent = n; };
+  $("#minus").onclick = () => { n = Math.max(min, n - 1); show(); };
+  $("#plus").onclick = () => { n = Math.min(8, n + 1); show(); };
+  $("#back").onclick = () => showHome();
+  $("#save").onclick = async () => {
+    try { await api("players", { players: n }); toast("Saved"); showHome(); } catch (e) { $("#err").textContent = e.message; }
+  };
 }
 
 function showMyLink() {
   app.innerHTML = `${brand}<h1>Your personal link</h1>
-    <p class="muted">Open this on a new phone, or after clearing your browser, to get back in as ${esc(S.me.name)}. Keep it to yourself: anyone with it can play as you.</p>
+    <p class="muted">Open this on a new phone, or after clearing your browser, to get back into ${esc(S.group.name)} as ${esc(S.me.name)}. Keep it to yourself: anyone with it can play as you.</p>
     <div class="card"><p class="small" style="word-break:break-all">${esc(myUrl())}</p><button class="btn primary" id="copy">Copy</button></div>
     <p class="muted small">Tip: in your browser's menu, choose "Add to Home Screen" so the game opens like an app.</p>
     <button class="btn" id="back">Back</button>`;
@@ -182,8 +262,8 @@ async function startPlaying() {
     let r;
     try { r = await api("play", {}); } catch (e) { toast(e.message); return showHome(); }
     if (r.timedOut?.length) toast(`Time ran out on round ${r.timedOut.join(" and ")} while you were away.`, 3500);
-    if (r.caughtUp) { toast("All caught up!"); return showHome(); }
-    if (r.generating) { loading(`Picking the day's places… ${r.found} of 5 found`); await new Promise((ok) => setTimeout(ok, 600)); continue; }
+    if (r.caughtUp) { toast("You've played this challenge."); return showHome(); }
+    if (r.generating) { loading(`Picking 5 new places… ${r.found} of 5 found`); await new Promise((ok) => setTimeout(ok, 600)); continue; }
     return openRound(r);
   }
   toast("Couldn't find enough street photos right now. Try again in a minute.");
@@ -196,7 +276,7 @@ function openRound(r) {
   play.hidden = false;
   document.body.style.overflow = "hidden";
   $("#play-round").textContent = `Round ${r.idx + 1} / 5`;
-  $("#play-day").textContent = `Day ${r.number}`;
+  $("#play-day").textContent = S.group.name.length > 16 ? `Challenge ${r.number}` : S.group.name;
   $("#sheet").classList.remove("open");
   $("#sheet-label").textContent = "Open map";
   setTimer(r.remainingMs);
@@ -320,7 +400,7 @@ function showRoundResult(res, r, timeUp) {
   const msg = res.pin == null ? (timeUp ? "Time ran out with no pin." : "No pin.")
     : res.points === 1000 ? "Spot on!" : res.points >= 900 ? "So close!" : res.points >= 500 ? "Nice one." : res.points >= 150 ? "Right part of the world?" : "Far off this time.";
   app.innerHTML = `${brand}
-    <div class="row between"><h1>Round ${r.idx + 1} / 5</h1><span class="muted">Day ${r.number}</span></div>
+    <div class="row between"><h1>Round ${r.idx + 1} / 5</h1><span class="muted">Challenge ${r.number}</span></div>
     <p class="muted">${esc(msg)}</p>
     <div class="map" id="rmap"></div>
     <div class="stats" style="margin-top:12px">
@@ -330,7 +410,7 @@ function showRoundResult(res, r, timeUp) {
     </div>
     <p style="margin-top:14px"><b>${esc(res.answer.place)}</b></p>
     <p class="small muted">Other players' pins stay hidden until everyone has played.</p>
-    <button class="btn primary big" id="next" style="margin-top:8px">${res.dayDone ? "See your day" : "Next round"}</button>`;
+    <button class="btn primary big" id="next" style="margin-top:8px">${res.dayDone ? "See your challenge" : "Next round"}</button>`;
   resultMap($("#rmap"), res.answer, res.pin ? [{ ...res.pin, color: S.me.color }] : []);
   $("#next").onclick = () => (res.dayDone ? showDay(res.date, { justFinished: true }) : startPlaying());
 }
@@ -357,20 +437,22 @@ async function showDay(date, opts = {}) {
   let d;
   try { d = await api("day?date=" + date); } catch (e) { toast(e.message); return showHome(); }
   const mine = d.board.find((b) => b.name === S.me.name);
-  const head = `${brand}<div class="row between"><h1>Day ${d.number}</h1><span class="muted">${esc(fmtDate(d.date))}</span></div>`;
+  const head = `${brand}<button class="btn ghost" id="toses" style="margin:-4px 0 4px -6px;min-height:36px;padding:6px 8px">← ${esc(S.group.name)}</button><h1>Challenge ${d.number}</h1>`;
 
   if (!d.revealed) {
-    const nudge = `Self Geo Guessing, Day ${d.number}: ${d.playedBy.join(", ")} ${d.playedBy.length === 1 ? "has" : "have"} played. Waiting on ${d.waitingOn.join(", ")}!`;
+    const nudge = `Self Geo Guessing, ${S.group.name}: challenge ${d.number} is waiting for ${d.waitingOn.join(", ") || "more players"}!`;
+    const who = waitingText(d);
     app.innerHTML = `${head}
       <div class="card hero center"><div class="muted small">Your total</div><div class="big-number">${fmtPts(mine?.total)}</div><div class="muted small">out of 5,000 · ${esc(fmtSecs(mine?.seconds))}</div></div>
-      <div class="card"><h3>Waiting for ${d.waitingOn.length} ${d.waitingOn.length === 1 ? "friend" : "friends"}</h3>
-        <p class="muted">${esc(d.waitingOn.join(", "))} still ${d.waitingOn.length === 1 ? "has" : "have"} to play. Everyone's pins and the board open once they have.</p>
+      <div class="card"><h3>Not everyone has played yet</h3>
+        <p class="muted">${esc(who)}. Everyone's pins, the ranking and the next 5 places open once ${S.group.players === 2 ? "both players are" : `all ${S.group.players} players are`} done.</p>
         <button class="btn primary" id="nudge">Nudge in the group chat</button></div>
       <h2>Your rounds</h2>
       ${d.rounds.map((r) => { const g = d.guesses.find((x) => x.idx === r.idx); return `<div class="day"><div><div class="when">${r.idx + 1}. ${esc(r.place)}</div><div class="small muted">${esc(fmtKm(g?.distance_km))} · ${esc(fmtSecs(g?.seconds))}</div></div><b>${fmtPts(g?.points)}</b></div>`; }).join("")}
-      <div class="row wrap" style="margin-top:18px"><button class="btn big" id="home">${S && S.toPlay > (opts.justFinished ? 1 : 0) ? "Play the next day" : "Back"}</button></div>`;
+      <div class="row wrap" style="margin-top:18px"><button class="btn big" id="home">Back</button></div>`;
     $("#nudge").onclick = () => share(nudge, HOME);
-    $("#home").onclick = () => (S && S.toPlay > (opts.justFinished ? 1 : 0) ? startPlaying() : showHome());
+    $("#home").onclick = () => showHome();
+    $("#toses").onclick = () => showHome();
     return;
   }
 
@@ -391,24 +473,29 @@ async function showDay(date, opts = {}) {
       <div class="small" style="margin-top:8px">${d.guesses.filter((g) => g.idx === r.idx).sort((a, b) => b.points - a.points || a.seconds - b.seconds)
         .map((g) => `<div class="row between c${g.color}" style="padding:3px 0"><span class="row" style="gap:6px"><span class="dot"></span>${esc(g.name)}</span><span class="muted">${esc(fmtKm(g.distance_km))} · ${esc(fmtSecs(g.seconds))}</span><b>${fmtPts(g.points)}</b></div>`).join("")}
         <a class="small" href="https://www.mapillary.com/app/?pKey=${encodeURIComponent(r.imageId)}" target="_blank" rel="noopener">Open this place on Mapillary</a></div>`).join("")}
-    <div style="margin-top:22px"><button class="btn big" id="home">Back</button></div>`;
+    <div style="margin-top:22px">${d.nextOpen ? `<button class="btn primary big" id="next">Play challenge ${d.number + 1}</button>` : ""}<button class="btn big" id="home" style="margin-top:10px">Back</button></div>`;
   for (const r of d.rounds) resultMap($("#m" + r.idx), r, d.guesses.filter((g) => g.idx === r.idx && g.lat != null));
   $("#home").onclick = () => showHome();
+  $("#toses").onclick = () => showHome();
+  $("#next")?.addEventListener("click", async () => { S = await api("state").catch(() => S); if (S.current.mine === "todo") startPlaying(); else showHome(); });
 }
 
-// ---------- standings ----------
+// ---------- scoreboard ----------
 async function showStandings() {
   loading();
   let s;
   try { s = await api("standings"); } catch (e) { toast(e.message); return showHome(); }
-  app.innerHTML = `${brand}<h1>Standings</h1>
-    <p class="muted">${s.days} revealed ${s.days === 1 ? "day" : "days"}. Days still waiting on someone don't count yet.</p>
-    <div class="card"><table class="board"><thead><tr><th>Player</th><th class="num">Wins</th><th class="num">Week</th><th class="num">Month</th><th class="num">All</th></tr></thead><tbody>
-    ${s.table.map((t) => `<tr class="c${t.color}"><td><span class="row" style="gap:6px"><span class="dot"></span>${esc(t.name)}</span></td><td class="num"><b>${t.wins}</b></td><td class="num">${fmtPts(t.week)}</td><td class="num">${fmtPts(t.month)}</td><td class="num">${fmtPts(t.total)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">Nothing revealed yet.</td></tr>`}
+  app.innerHTML = `${brand}<h1>Scoreboard</h1>
+    <p class="muted">${esc(S.group.name)} · ${s.challenges} finished ${s.challenges === 1 ? "challenge" : "challenges"}. The one in progress counts once everyone has played it.</p>
+    <div class="card"><table class="board"><thead><tr><th>Player</th><th class="num">Wins</th><th class="num">Points</th><th class="num">Average</th><th class="num">Best</th></tr></thead><tbody>
+    ${s.table.map((t) => `<tr class="c${t.color}"><td><span class="row" style="gap:6px"><span class="dot"></span>${esc(t.name)}</span></td><td class="num"><b>${t.wins}</b></td><td class="num">${fmtPts(t.total)}</td><td class="num">${fmtPts(t.average)}</td><td class="num">${fmtPts(t.best)}</td></tr>`).join("") || `<tr><td colspan="5" class="muted">Nothing finished yet.</td></tr>`}
     </tbody></table></div>
-    <p class="small muted">Wins: days you topped the board. Week starts Monday.</p>
+    <p class="small muted">Wins: challenges you topped. Points: all finished challenges added up. Each challenge is out of 5,000.</p>
     <button class="btn" id="home">Back</button>`;
   $("#home").onclick = () => showHome();
 }
+
+// for poking around in the browser console
+window.sgg = { get state() { return S; }, get sessions() { return sessions; }, api, showHome, showSessions, openSession, showStandings };
 
 boot();
