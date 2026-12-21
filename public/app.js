@@ -364,18 +364,21 @@ async function updateCompass() {
   } catch {}
 }
 $("#compass").onclick = async () => {
-  // turn the view to face north: in a 360° photo, moving the centre by 1/360 turns the view by 1°
+  // Turn the view to face north. In a 360° photo, moving the view centre by 1/360 turns it by 1°.
   const v = P.viewer;
   if (!v) return;
+  const off = (b) => ((b + 540) % 360) - 180; // -180..180, 0 = north
+  const settle = () => new Promise((ok) => setTimeout(ok, 250));
   try {
-    for (let i = 0; i < 2; i++) {
-      const b = await v.getBearing();
-      if (Math.abs(((b + 540) % 360) - 180) < 2) break;
+    let dir = 1;
+    for (let i = 0; i < 3; i++) {
+      const b = off(await v.getBearing());
+      if (Math.abs(b) < 2) break;
       const [x, y] = await v.getCenter();
-      let nx = x - b / 360;
-      nx -= Math.floor(nx);
-      v.setCenter([nx, y]);
-      await new Promise((ok) => setTimeout(ok, 120));
+      const nx = x - dir * b / 360;
+      v.setCenter([nx - Math.floor(nx), y]);
+      await settle();
+      if (Math.abs(off(await v.getBearing())) > Math.abs(b) + 1) dir = -dir; // wrong way round: undo and flip
     }
   } catch {}
   updateCompass();
