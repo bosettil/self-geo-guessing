@@ -63,6 +63,7 @@ async function boot() {
 }
 
 // ---------- all sessions ----------
+let editing = false; // the sessions list in "delete" mode
 async function showSessions() {
   closePlay();
   token = null; S = null;
@@ -77,7 +78,10 @@ async function showSessions() {
   saveSessions();
   const order = (x) => (!x.st.current ? 2 : x.st.current.mine === "todo" ? 0 : 1); // your turn first
   live.sort((a, b) => order(a) - order(b));
-  const card = (x) => {
+  const card = (x) => editing
+    ? `<div class="card row between"><div><h3>${esc(x.st.group?.name || x.name || "Session")}</h3><p class="small muted" style="margin:0">${esc((x.st.members || []).map((m) => m.name).join(", "))}</p></div><button class="btn danger" data-remove="${esc(x.token)}">Delete</button></div>`
+    : cardView(x);
+  const cardView = (x) => {
     if (!x.st.group) return `<div class="card"><h3>${esc(x.name || "Session")}</h3><p class="muted small">Couldn't load it right now.</p></div>`;
     const st = x.st, c = st.current;
     const status = c.mine === "todo" ? `<span class="chip todo">Your turn</span>` : `<span class="chip">Waiting</span>`;
@@ -91,12 +95,21 @@ async function showSessions() {
     </button>`;
   };
   app.innerHTML = `${brand}
-    <div class="row between"><h1>Your sessions</h1></div>
+    <div class="row between"><h1>Your sessions</h1>${live.length ? `<button class="btn ghost" id="edit" style="min-height:38px;padding:6px 12px">${editing ? "Done" : "Edit"}</button>` : ""}</div>
     <button class="btn primary big" id="new" style="margin:10px 0 4px">+ New session</button>
     ${live.map(card).join("")}
     <p class="small muted" style="margin-top:18px">Street photos © Mapillary contributors (CC BY-SA). Maps © OpenStreetMap contributors.</p>`;
   $("#new").onclick = () => showNewSession(false);
+  $("#edit")?.addEventListener("click", () => { editing = !editing; showSessions(); });
   for (const b of app.querySelectorAll("[data-token]")) b.onclick = () => openSession(b.dataset.token);
+  for (const b of app.querySelectorAll("[data-remove]")) b.onclick = () => {
+    const x = live.find((y) => y.token === b.dataset.remove);
+    if (!confirm(`Delete "${x?.name || "this session"}" from this phone?\n\nThe other players can keep playing it. To get it back later, you'd need your personal link for it.`)) return;
+    sessions = sessions.filter((y) => y.token !== b.dataset.remove);
+    saveSessions();
+    if (!sessions.length) editing = false;
+    showSessions();
+  };
 }
 
 function waitingText(c) {
