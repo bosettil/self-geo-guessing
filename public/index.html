@@ -25,8 +25,38 @@
       <div class="play-meta"><span id="play-round">Round 1 / 5</span><span id="play-day">Day 1</span><span id="play-secs">60</span></div>
       <div class="timer"><div id="timer-bar"></div></div>
     </header>
-    <div id="sheet" class="sheet">
-      <button id="sheet-handle" class="sheet-handle" type="button"><span></span><b id="sheet-label">Open map</b></button>
+    <div id="pano-wait" class="pano-wait" hidden>
+      <div class="spinner"></div>
+      <p><b>Loading the photo…</b></p>
+      <p class="small muted">Your 60 seconds start once it's on screen.</p>
+      <div id="pano-slow" class="stack" hidden>
+        <p class="small">This photo is slow to load. Your clock hasn't started.</p>
+        <button id="pano-retry" class="btn primary" type="button">Try again</button>
+        <button id="pano-skip" class="btn ghost" type="button">Skip this place (0 points)</button>
+      </div>
+    </div>
+    <button id="compass" class="compass" type="button" hidden aria-label="Compass. Tap to face north" title="Tap to face north">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <circle cx="32" cy="32" r="30" fill="#000b" stroke="#fff6" stroke-width="2"/>
+        <g id="compass-rose">
+          <path d="M32 12 L38 32 L26 32 Z" fill="#ff5a4e"/><path d="M32 52 L38 32 L26 32 Z" fill="#e9eee9"/>
+          <circle cx="32" cy="32" r="2.5" fill="#13201b"/>
+          <text x="32" y="10" text-anchor="middle" font-size="10" font-weight="800" fill="#ff8a7a">N</text>
+          <text x="56" y="35.5" text-anchor="middle" font-size="8" font-weight="700" fill="#fffc">E</text>
+          <text x="8" y="35.5" text-anchor="middle" font-size="8" font-weight="700" fill="#fffc">W</text>
+          <text x="32" y="61" text-anchor="middle" font-size="8" font-weight="700" fill="#fffc">S</text>
+        </g>
+      </svg>
+    </button>
+    <button id="map-btn" class="map-fab" type="button" aria-label="Open the map to guess">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Zm0 2.2 6 2v11.6l-6-2V6.2Z" fill="currentColor"/></svg>
+      <span id="map-btn-label">Map</span>
+    </button>
+    <div id="sheet" class="map-panel">
+      <div class="map-panel-top">
+        <button id="map-close" class="btn" type="button">← Photo</button>
+        <div class="seg" role="group" aria-label="Map style"><button type="button" data-style="normal">Map</button><button type="button" data-style="terrain">Terrain</button><button type="button" data-style="satellite">Satellite</button></div>
+      </div>
       <div id="guess-map" class="map"></div>
       <div class="sheet-actions">
         <button id="guess-btn" class="btn primary big" type="button" disabled>Tap the map to place your pin</button>
