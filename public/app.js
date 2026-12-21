@@ -277,14 +277,13 @@ function openRound(r) {
   document.body.style.overflow = "hidden";
   $("#play-round").textContent = `Round ${r.idx + 1} / 5`;
   $("#play-day").textContent = S.group.name.length > 16 ? `Challenge ${r.number}` : S.group.name;
-  $("#sheet").classList.remove("open");
-  $("#sheet-label").textContent = "Open map";
+  showMap(false);
   setTimer(r.remainingMs);
 
   // guess map
   if (!P.map) {
     P.map = L.map("guess-map", { worldCopyJump: true, zoomControl: false, attributionControl: true, minZoom: 1 }).setView([20, 0], 1);
-    tiles().addTo(P.map);
+    P.layer = tiles().addTo(P.map);
     P.map.on("click", (e) => placePin(e.latlng));
   } else {
     P.map.setView([20, 0], 1);
@@ -292,29 +291,104 @@ function openRound(r) {
   if (P.marker) { P.marker.remove(); P.marker = null; }
   updateGuessBtn();
 
-  // panorama
+  // panorama: the clock starts only once the photo is actually on screen
   const mockBox = $("#mock-pano");
   if (r.mock || S.mapillaryToken === "mock") {
     mockBox.hidden = false;
+    $("#compass").hidden = true;
     $("#mock-hint").textContent = `(The answer is near ${r.imageId.slice(5)}.)`;
     beginClock();
   } else {
     mockBox.hidden = true;
-    if (!P.viewer) {
-      P.viewer = new mapillary.Viewer({
-        accessToken: S.mapillaryToken,
-        container: "pano",
-        imageId: r.imageId,
-        component: { cover: false, bearing: true, sequence: true, direction: true, zoom: true, spatial: false },
-      });
-      P.viewer.on("image", beginClock);
-      addEventListener("resize", () => P.viewer?.resize());
-    } else {
-      P.viewer.moveTo(r.imageId).then(beginClock).catch(beginClock);
-    }
-    setTimeout(beginClock, 8000); // start anyway if the photo is slow to appear
+    loadPhoto(r);
   }
 }
+
+function loadPhoto(r) {
+  // A round that already started (app closed mid-round) keeps its clock; otherwise show "loading" until the photo is up.
+  const wait = $("#pano-wait");
+  wait.hidden = false;
+  $("#pano-slow").hidden = true;
+  clearTimeout(P.slowTimer);
+  P.slowTimer = setTimeout(() => { if (P.round === r && !P.started) $("#pano-slow").hidden = false; }, 15000);
+  const shown = () => {
+    if (P.round !== r || P.started) return;
+    // wait two frames so the photo has been painted, not only fetched
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (P.round !== r || P.started) return;
+      wait.hidden = true;
+      clearTimeout(P.slowTimer);
+      $("#compass").hidden = false;
+      updateCompass();
+      beginClock();
+    }));
+  };
+  const failed = () => { if (P.round === r && !P.started) $("#pano-slow").hidden = false; };
+  if (!P.viewer) {
+    P.viewer = new mapillary.Viewer({
+      accessToken: S.mapillaryToken,
+      container: "pano",
+      imageId: r.imageId,
+      component: { cover: false, bearing: false, sequence: true, direction: true, zoom: true, spatial: false },
+    });
+    P.viewer.on("load", shown);             // first photo drawn on screen
+    P.viewer.on("pov", updateCompass);
+    P.viewer.on("image", updateCompass);
+    addEventListener("resize", () => P.viewer?.resize());
+  } else {
+    P.viewer.moveTo(r.imageId).then(shown, failed);
+  }
+}
+
+$("#pano-retry").onclick = () => {
+  if (!P.round || P.started) return;
+  const r = P.round;
+  if (P.viewer) { try { P.viewer.remove(); } catch {} P.viewer = null; $("#pano").innerHTML = ""; }
+  loadPhoto(r);
+};
+$("#pano-skip").onclick = async () => {
+  if (!P.round || P.started) return;
+  $("#pano-wait").hidden = true;
+  P.started = true;
+  const r = P.round;
+  try { await api("start", { date: r.date, idx: r.idx }); } catch (e) { toast(e.message); P.started = false; return; }
+  submitGuess(false);
+};
+
+// ---------- compass ----------
+async function updateCompass() {
+  if (!P.viewer || $("#compass").hidden) return;
+  try {
+    const b = await P.viewer.getBearing();
+    if (Number.isFinite(b)) $("#compass-rose").setAttribute("transform", `rotate(${-b} 32 32)`);
+  } catch {}
+}
+$("#compass").onclick = async () => {
+  // turn the view to face north: in a 360° photo, moving the centre by 1/360 turns the view by 1°
+  const v = P.viewer;
+  if (!v) return;
+  try {
+    for (let i = 0; i < 2; i++) {
+      const b = await v.getBearing();
+      if (Math.abs(((b + 540) % 360) - 180) < 2) break;
+      const [x, y] = await v.getCenter();
+      let nx = x - b / 360;
+      nx -= Math.floor(nx);
+      v.setCenter([nx, y]);
+      await new Promise((ok) => setTimeout(ok, 120));
+    }
+  } catch {}
+  updateCompass();
+};
+
+// ---------- guessing map ----------
+function showMap(open) {
+  $("#sheet").classList.toggle("open", open);
+  $("#map-btn").hidden = open;
+  if (open) setTimeout(() => P.map?.invalidateSize(), 30);
+}
+$("#map-btn").onclick = () => showMap(true);
+$("#map-close").onclick = () => showMap(false);
 
 async function beginClock() {
   if (P.started || !P.round) return;
@@ -346,9 +420,26 @@ function tick() {
   loop();
 }
 
-function tiles() {
-  return L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap" });
-}
+// Map styles, all free with no account: OpenStreetMap, OpenTopoMap (terrain), Esri World Imagery (satellite)
+const STYLE_KEY = "sgg.mapStyle";
+const MAP_STYLES = {
+  normal: () => L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap" }),
+  terrain: () => L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", { maxZoom: 17, subdomains: "abc", attribution: "© OpenStreetMap, SRTM · style © OpenTopoMap (CC BY-SA)" }),
+  satellite: () => L.layerGroup([
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 18, attribution: "Imagery © Esri, Maxar, Earthstar Geographics" }),
+    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", { maxZoom: 18 }),
+  ]),
+};
+const mapStyle = () => (MAP_STYLES[localStorage.getItem(STYLE_KEY)] ? localStorage.getItem(STYLE_KEY) : "normal");
+function tiles() { return MAP_STYLES[mapStyle()](); }
+function markStyle() { for (const b of document.querySelectorAll("[data-style]")) b.classList.toggle("on", b.dataset.style === mapStyle()); }
+for (const b of document.querySelectorAll("[data-style]")) b.onclick = () => {
+  localStorage.setItem(STYLE_KEY, b.dataset.style);
+  markStyle();
+  if (P.map) { P.layer?.remove(); P.layer = tiles().addTo(P.map); }
+};
+markStyle();
+
 const pinIcon = (color) => L.divIcon({ className: "", html: `<div class="pin c${color}"></div>`, iconSize: [22, 22], iconAnchor: [3, 22] });
 const flagIcon = () => L.divIcon({ className: "", html: `<div class="flag">🏁</div>`, iconSize: [26, 26], iconAnchor: [6, 24] });
 
@@ -363,13 +454,10 @@ function updateGuessBtn() {
   const b = $("#guess-btn");
   b.disabled = !P.marker;
   b.textContent = P.marker ? "Guess" : "Tap the map to place your pin";
+  $("#map-btn").classList.toggle("pinned", !!P.marker);
+  $("#map-btn-label").textContent = P.marker ? "Map · pinned" : "Map";
 }
 
-$("#sheet-handle").onclick = () => {
-  const open = $("#sheet").classList.toggle("open");
-  $("#sheet-label").textContent = open ? "Back to the street" : "Open map";
-  setTimeout(() => P.map?.invalidateSize(), 280);
-};
 $("#guess-btn").onclick = () => submitGuess(false);
 
 async function submitGuess(timeUp) {
@@ -392,6 +480,7 @@ async function submitGuess(timeUp) {
 
 function closePlay() {
   $("#play").hidden = true;
+  clearTimeout(P.slowTimer);
   document.body.style.overflow = "";
   cancelAnimationFrame(P.raf);
 }
