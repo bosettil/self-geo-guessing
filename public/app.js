@@ -104,7 +104,7 @@ async function showSessions() {
     <div class="row between"><h1>Your sessions</h1>${live.length ? `<button class="btn ghost" id="edit" style="min-height:38px;padding:6px 12px">${editing ? "Done" : "Edit"}</button>` : ""}</div>
     <button class="btn primary big" id="new" style="margin:10px 0 4px">+ New session</button>
     ${live.map(card).join("")}
-    <p class="small muted" style="margin-top:18px">Street photos © Mapillary contributors (CC BY-SA). Maps © OpenStreetMap contributors.</p>`;
+    <p class="small muted" style="margin-top:18px">Street View and maps by Google (<a href="https://maps.google.com/help/terms_maps/" target="_blank" rel="noopener">terms</a>, <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">privacy</a>).</p>`;
   $("#new").onclick = () => showNewSession(false);
   $("#edit")?.addEventListener("click", () => { editing = !editing; showSessions(); });
   for (const b of app.querySelectorAll("[data-token]")) b.onclick = () => openSession(b.dataset.token);
@@ -284,6 +284,14 @@ const P = { viewer: null, map: null, marker: null, round: null, deadline: 0, raf
 
 async function startPlaying() {
   loading("Getting your next place…");
+  // Make sure the photo viewer and the map are both allowed before a clock can start.
+  try {
+    if (!P.viewer && !S.mock) await reserve("pano");
+    if (!P.map) await reserve("map");
+  } catch (e) {
+    if (e.status === 429) return showPaused(e.message);
+    toast(e.message); return showHome();
+  }
   for (let tries = 0; tries < 12; tries++) {
     let r;
     try { r = await api("play", {}); } catch (e) { toast(e.message); return showHome(); }
@@ -294,6 +302,13 @@ async function startPlaying() {
   }
   toast("Couldn't find enough street photos right now. Try again in a minute.");
   showHome();
+}
+
+function showPaused(msg) {
+  app.innerHTML = `${brand}<h1>Taking a break</h1>
+    <p>${esc(msg)}</p><p class="muted">Your sessions and scores are safe. You can carry on where you left off.</p>
+    <button class="btn" id="back">Back</button>`;
+  $("#back").onclick = () => showHome();
 }
 
 function openRound(r) {
@@ -307,19 +322,13 @@ function openRound(r) {
   setTimer(r.remainingMs);
 
   // guess map
-  if (!P.map) {
-    P.map = L.map("guess-map", { worldCopyJump: true, zoomControl: false, attributionControl: true, minZoom: 1 }).setView([20, 0], 1);
-    P.layer = tiles().addTo(P.map);
-    P.map.on("click", (e) => placePin(e.latlng));
-  } else {
-    P.map.setView([20, 0], 1);
-  }
-  if (P.marker) { P.marker.remove(); P.marker = null; }
+  clearPin();
   updateGuessBtn();
+  setupGuessMap();
 
   // panorama: the clock starts only once the photo is actually on screen
   const mockBox = $("#mock-pano");
-  if (r.mock || S.mapillaryToken === "mock") {
+  if (r.mock || S.mock) {
     mockBox.hidden = false;
     $("#compass").hidden = true;
     $("#mock-hint").textContent = `(The answer is near ${r.imageId.slice(5)}.)`;
@@ -330,46 +339,84 @@ function openRound(r) {
   }
 }
 
-function loadPhoto(r) {
+async function loadPhoto(r) {
   // A round that already started (app closed mid-round) keeps its clock; otherwise show "loading" until the photo is up.
   const wait = $("#pano-wait");
   wait.hidden = false;
   $("#pano-slow").hidden = true;
   clearTimeout(P.slowTimer);
   P.slowTimer = setTimeout(() => { if (P.round === r && !P.started) $("#pano-slow").hidden = false; }, 15000);
-  const shown = () => {
-    if (P.round !== r || P.started) return;
-    // wait two frames so the photo has been painted, not only fetched
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (P.round !== r || P.started) return;
-      wait.hidden = true;
-      clearTimeout(P.slowTimer);
-      $("#compass").hidden = false;
-      updateCompass();
-      beginClock();
-    }));
-  };
-  const failed = () => { if (P.round === r && !P.started) $("#pano-slow").hidden = false; };
-  if (!P.viewer) {
-    P.viewer = new mapillary.Viewer({
-      accessToken: S.mapillaryToken,
-      container: "pano",
-      imageId: r.imageId,
-      component: { cover: false, bearing: false, sequence: true, direction: true, zoom: true, spatial: false },
-    });
-    P.viewer.on("load", shown);             // first photo drawn on screen
-    P.viewer.on("pov", updateCompass);
-    P.viewer.on("image", updateCompass);
-    addEventListener("resize", () => P.viewer?.resize());
-  } else {
-    P.viewer.moveTo(r.imageId).then(shown, failed);
+  const waiting = () => P.round === r && !P.started;
+  try {
+    if (!P.viewer) await use("pano");
+    if (!waiting()) return;
+    const id = r.imageId.replace(/^gsv:/, "");
+    if (!P.viewer) {
+      // One viewer for the whole visit: Google counts each new viewer, not each photo.
+      P.viewer = new google.maps.StreetViewPanorama($("#pano"), {
+        visible: true,
+        addressControl: false, showRoadLabels: false, // these would give the place away
+        linksControl: true, clickToGo: true, zoomControl: true,
+        zoomControlOptions: { position: google.maps.ControlPosition.RIGHT_CENTER },
+        panControl: false, fullscreenControl: false, enableCloseButton: false,
+        motionTracking: false, motionTrackingControl: false,
+      });
+      P.viewer.addListener("pov_changed", updateCompass);
+    }
+    const v = P.viewer;
+    await showPano(v, id);
+    if (!waiting() || v !== P.viewer) return;
+    v.setPov({ heading: v.getPhotographerPov()?.heading || 0, pitch: 0 });
+    v.setZoom(1);
+    await photoDrawn(id);
+    if (!waiting() || v !== P.viewer) return;
+    wait.hidden = true;
+    clearTimeout(P.slowTimer);
+    $("#compass").hidden = false;
+    updateCompass();
+    beginClock();
+  } catch (e) {
+    console.warn("street view", e);
+    if (waiting()) $("#pano-slow").hidden = false;
   }
+}
+
+// Switches the viewer to a photo; done once Google has found it.
+function showPano(v, id) {
+  if (v.getStatus() === "OK" && v.getPano() === id) return; // already there: Google sends no event
+  return new Promise((ok, fail) => {
+    const l = v.addListener("status_changed", () => {
+      const st = v.getStatus();
+      if (st === "OK" && v.getPano() !== id) return; // still the previous round's photo
+      l.remove();
+      st === "OK" ? ok() : fail(new Error(st));
+    });
+    v.setPano(id);
+  });
+}
+
+// Google has no "photo is on screen" event, so watch its image tiles arrive: done when some have
+// come in (now, or earlier in this visit) and no more followed for a moment. Gives up waiting after 8 seconds.
+async function photoDrawn(id) {
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  let seen = 0;
+  const watch = new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) if (e.name.includes(encodeURIComponent(id)) && /tile/.test(e.name)) seen++;
+  });
+  watch.observe({ type: "resource", buffered: true });
+  for (let t = 0, last = 0, quiet = 0; t < 8000; t += 100) {
+    await pause(100);
+    quiet = seen > last ? 0 : quiet + 100;
+    last = seen;
+    if (seen && quiet >= 300) break;
+  }
+  watch.disconnect();
 }
 
 $("#pano-retry").onclick = () => {
   if (!P.round || P.started) return;
   const r = P.round;
-  if (P.viewer) { try { P.viewer.remove(); } catch {} P.viewer = null; $("#pano").innerHTML = ""; }
+  if (P.viewer) { google.maps.event.clearInstanceListeners(P.viewer); P.viewer = null; $("#pano").innerHTML = ""; }
   loadPhoto(r);
 };
 $("#pano-skip").onclick = async () => {
@@ -382,39 +429,15 @@ $("#pano-skip").onclick = async () => {
 };
 
 // ---------- compass ----------
-async function updateCompass() {
-  if (!P.viewer || $("#compass").hidden) return;
-  try {
-    const b = await P.viewer.getBearing();
-    if (Number.isFinite(b)) $("#compass-rose").setAttribute("transform", `rotate(${-b} 32 32)`);
-  } catch {}
+function updateCompass() {
+  if (P.viewer) $("#compass-rose").setAttribute("transform", `rotate(${-P.viewer.getPov().heading} 32 32)`);
 }
-$("#compass").onclick = async () => {
-  // Turn the view to face north. In a 360° photo, moving the view centre by 1/360 turns it by 1°.
-  const v = P.viewer;
-  if (!v) return;
-  const off = (b) => ((b + 540) % 360) - 180; // -180..180, 0 = north
-  const settle = () => new Promise((ok) => setTimeout(ok, 250));
-  try {
-    let dir = 1;
-    for (let i = 0; i < 3; i++) {
-      const b = off(await v.getBearing());
-      if (Math.abs(b) < 2) break;
-      const [x, y] = await v.getCenter();
-      const nx = x - dir * b / 360;
-      v.setCenter([nx - Math.floor(nx), y]);
-      await settle();
-      if (Math.abs(off(await v.getBearing())) > Math.abs(b) + 1) dir = -dir; // wrong way round: undo and flip
-    }
-  } catch {}
-  updateCompass();
-};
+$("#compass").onclick = () => P.viewer?.setPov({ heading: 0, pitch: P.viewer.getPov().pitch });
 
 // ---------- guessing map ----------
 function showMap(open) {
   $("#sheet").classList.toggle("open", open);
   $("#map-btn").hidden = open;
-  if (open) setTimeout(() => P.map?.invalidateSize(), 30);
 }
 $("#map-btn").onclick = () => showMap(true);
 $("#map-close").onclick = () => showMap(false);
@@ -449,36 +472,79 @@ function tick() {
   loop();
 }
 
-// Map styles, all free with no account: OpenStreetMap, OpenTopoMap (terrain), Esri World Imagery (satellite)
+// ---------- Google Maps ----------
+// Google charges per Street View viewer and per map once the free monthly allowance is used up.
+// The game server counts both and says no before that happens, so never create one without use().
+const reserved = { pano: 0, map: 0 };
+let mapsKey = null;
+async function reserve(kind) {
+  if (reserved[kind]) return;
+  mapsKey = (await api("google", { [kind]: 1 })).key;
+  reserved[kind]++;
+}
+async function use(kind) { // resolves once a new viewer or map may be created
+  if (!reserved[kind]) await reserve(kind);
+  reserved[kind]--;
+  await loadGoogleMaps();
+}
+
+let googleMaps = null;
+function loadGoogleMaps() {
+  googleMaps ||= new Promise((ok, fail) => {
+    window.sggMapsReady = ok;
+    window.gm_authFailure = () => toast("Google Maps refused the game's key.", 5000);
+    const s = document.createElement("script");
+    s.src = `https://maps.googleapis.com/maps/api/js?v=weekly&loading=async&callback=sggMapsReady${mapsKey ? `&key=${encodeURIComponent(mapsKey)}` : ""}`; // no key: local testing
+    s.onerror = () => { s.remove(); fail(new Error("Google Maps didn't load")); };
+    document.head.append(s);
+  })
+    .then(() => Promise.all(["maps", "streetView", "marker"].map((l) => google.maps.importLibrary(l))))
+    .catch((e) => { googleMaps = null; throw e; }); // so the next try starts over
+  return googleMaps;
+}
+
 const STYLE_KEY = "sgg.mapStyle";
-const MAP_STYLES = {
-  normal: () => L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "© OpenStreetMap" }),
-  terrain: () => L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", { maxZoom: 17, subdomains: "abc", attribution: "© OpenStreetMap, SRTM · style © OpenTopoMap (CC BY-SA)" }),
-  satellite: () => L.layerGroup([
-    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", { maxZoom: 18, attribution: "Imagery © Esri, Maxar, Earthstar Geographics" }),
-    L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", { maxZoom: 18 }),
-  ]),
-};
+const MAP_STYLES = { normal: "roadmap", terrain: "terrain", satellite: "hybrid" };
+const newMap = (el) => new google.maps.Map(el, {
+  center: { lat: 20, lng: 0 }, zoom: 1, minZoom: 1,
+  mapTypeId: MAP_STYLES[mapStyle()],
+  disableDefaultUI: true, clickableIcons: false, gestureHandling: "greedy", backgroundColor: "#aad3df",
+});
+
+async function setupGuessMap() {
+  if (!P.map) {
+    try { await use("map"); } catch (e) { return toast(e.status === 429 ? e.message : "The map didn't load. Check your connection."); }
+    P.map = newMap($("#guess-map"));
+    P.map.addListener("click", (e) => placePin(e.latLng));
+  } else {
+    P.map.setCenter({ lat: 20, lng: 0 });
+    P.map.setZoom(1);
+  }
+}
 const mapStyle = () => (MAP_STYLES[localStorage.getItem(STYLE_KEY)] ? localStorage.getItem(STYLE_KEY) : "normal");
-function tiles() { return MAP_STYLES[mapStyle()](); }
 function markStyle() { for (const b of document.querySelectorAll("[data-style]")) b.classList.toggle("on", b.dataset.style === mapStyle()); }
 for (const b of document.querySelectorAll("[data-style]")) b.onclick = () => {
   localStorage.setItem(STYLE_KEY, b.dataset.style);
   markStyle();
-  if (P.map) { P.layer?.remove(); P.layer = tiles().addTo(P.map); }
+  P.map?.setMapTypeId(MAP_STYLES[mapStyle()]);
 };
 markStyle();
 
-const pinIcon = (color) => L.divIcon({ className: "", html: `<div class="pin c${color}"></div>`, iconSize: [22, 22], iconAnchor: [3, 22] });
-const flagIcon = () => L.divIcon({ className: "", html: `<div class="flag">🏁</div>`, iconSize: [26, 26], iconAnchor: [6, 24] });
+const svgIcon = (w, h, x, y, body) => ({
+  url: "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${body}</svg>`),
+  anchor: new google.maps.Point(x, y), // the spot in the picture that sits on the place
+});
+const PIN_COLORS = ["#f4c443", "#5fb8ff", "#ff7aa8", "#8be38f"]; // same as --p0 to --p3 in style.css
+const pinIcon = (color) => svgIcon(28, 32, 14, 30, `<path d="M14 29 6.6 20.4a10 10 0 1 1 14.8 0Z" fill="${PIN_COLORS[color] || PIN_COLORS[0]}" stroke="#0005" stroke-width="4"/><path d="M14 29 6.6 20.4a10 10 0 1 1 14.8 0Z" fill="${PIN_COLORS[color] || PIN_COLORS[0]}" stroke="#fff" stroke-width="2"/>`);
+const flagIcon = () => svgIcon(28, 28, 6, 25, `<text x="2" y="22" font-size="20">🏁</text>`);
 
-function placePin(latlng) {
-  if (!P.round || P.submitting) return;
-  if (!P.marker) {
-    P.marker = L.marker(latlng, { icon: pinIcon(S.me.color), draggable: true }).addTo(P.map);
-  } else P.marker.setLatLng(latlng);
+function placePin(latLng) {
+  if (!P.round || P.submitting || !latLng) return;
+  if (!P.marker) P.marker = new google.maps.Marker({ map: P.map, position: latLng, icon: pinIcon(S.me.color), draggable: true });
+  else P.marker.setPosition(latLng);
   updateGuessBtn();
 }
+function clearPin() { P.marker?.setMap(null); P.marker = null; }
 function updateGuessBtn() {
   const b = $("#guess-btn");
   b.disabled = !P.marker;
@@ -494,12 +560,12 @@ async function submitGuess(timeUp) {
   P.submitting = true;
   cancelAnimationFrame(P.raf);
   const r = P.round;
-  const ll = P.marker?.getLatLng().wrap();
+  const ll = P.marker?.getPosition();
   $("#guess-btn").disabled = true;
   $("#guess-btn").textContent = timeUp ? "Time's up…" : "Saving…";
   let res;
   for (let i = 0; i < 3 && !res; i++) {
-    try { res = await api("guess", { date: r.date, idx: r.idx, lat: ll?.lat ?? null, lng: ll?.lng ?? null }); }
+    try { res = await api("guess", { date: r.date, idx: r.idx, lat: ll?.lat() ?? null, lng: ll?.lng() ?? null }); }
     catch (e) { if (i === 2) { toast(e.message); P.submitting = false; updateGuessBtn(); return; } await new Promise((ok) => setTimeout(ok, 800)); }
   }
   P.round = null;
@@ -533,21 +599,48 @@ function showRoundResult(res, r, timeUp) {
   $("#next").onclick = () => (res.dayDone ? showDay(res.date, { justFinished: true }) : startPlaying());
 }
 
-function resultMap(el, answer, pins) {
-  const m = L.map(el, { zoomControl: false, attributionControl: true, worldCopyJump: true });
-  tiles().addTo(m);
-  const pts = [[answer.lat, answer.lng]];
-  L.marker([answer.lat, answer.lng], { icon: flagIcon() }).addTo(m);
-  for (const p of pins) {
-    // draw each pin on the copy of the world nearest the answer, so lines don't cross the whole map
-    let lng = p.lng; while (lng - answer.lng > 180) lng -= 360; while (answer.lng - lng > 180) lng += 360;
-    L.polyline([[p.lat, lng], [answer.lat, answer.lng]], { color: "#fff", weight: 2, dashArray: "5 6", opacity: 0.9 }).addTo(m);
-    L.marker([p.lat, lng], { icon: pinIcon(p.color) }).addTo(m);
-    pts.push([p.lat, lng]);
+// Result maps are kept and reused: Google counts each new map, not each time one is shown.
+const resultMaps = []; // [{ el, map, drawn }]
+async function resultMap(box, answer, pins) {
+  let m = resultMaps.find((x) => !x.el.isConnected);
+  if (!m) {
+    try { await use("map"); }
+    catch (e) { box.innerHTML = `<p class="small center map-error">${esc(e.status === 429 ? e.message : "The map didn't load.")}</p>`; return; }
+    if (!box.isConnected) { reserved.map++; return; } // the player has moved on: keep it for the next map
+    m = { el: document.createElement("div"), drawn: [] };
+    m.el.style.height = "100%";
+    box.append(m.el);
+    m.map = newMap(m.el);
+    resultMaps.push(m);
+  } else {
+    box.append(m.el);
+    m.map.setMapTypeId(MAP_STYLES[mapStyle()]);
   }
-  if (pts.length > 1) m.fitBounds(pts, { padding: [36, 36], maxZoom: 12 }); else m.setView(pts[0], 5);
-  return m;
+  const map = m.map;
+  m.drawn.forEach((x) => x.setMap(null));
+  m.drawn = [new google.maps.Marker({ map, position: { lat: answer.lat, lng: answer.lng }, icon: flagIcon() })];
+  let south = answer.lat, north = answer.lat, west = answer.lng, east = answer.lng;
+  for (const p of pins) {
+    // measure to the copy of the world nearest the answer, so the view doesn't span the whole map
+    let lng = p.lng; while (lng - answer.lng > 180) lng -= 360; while (answer.lng - lng > 180) lng += 360;
+    south = Math.min(south, p.lat); north = Math.max(north, p.lat); west = Math.min(west, lng); east = Math.max(east, lng);
+    const dash = { path: "M 0,-1 0,1", strokeColor: "#fff", strokeOpacity: 0.9, strokeWeight: 2, scale: 2.5 };
+    m.drawn.push(
+      new google.maps.Polyline({ map, path: [{ lat: p.lat, lng }, { lat: answer.lat, lng: answer.lng }], strokeOpacity: 0, clickable: false, icons: [{ icon: dash, offset: "0", repeat: "11px" }] }),
+      new google.maps.Marker({ map, position: { lat: p.lat, lng }, icon: pinIcon(p.color) }),
+    );
+  }
+  if (pins.length) {
+    map.setOptions({ maxZoom: 12 }); // don't zoom in further than this by itself
+    map.fitBounds(new google.maps.LatLngBounds({ lat: south, lng: west }, { lat: north, lng: east }), 36);
+    google.maps.event.addListenerOnce(map, "idle", () => map.setOptions({ maxZoom: null }));
+  } else { map.setCenter({ lat: answer.lat, lng: answer.lng }); map.setZoom(5); }
 }
+
+// Challenges from before the move to Google keep their Mapillary link.
+const placeLink = (r) => r.imageId.startsWith("gsv:")
+  ? `<a class="small" href="https://www.google.com/maps/@?api=1&amp;map_action=pano&amp;pano=${encodeURIComponent(r.imageId.slice(4))}&amp;viewpoint=${r.lat},${r.lng}" target="_blank" rel="noopener">Open this place in Google Maps</a>`
+  : `<a class="small" href="https://www.mapillary.com/app/?pKey=${encodeURIComponent(r.imageId)}" target="_blank" rel="noopener">Open this place on Mapillary</a>`;
 
 // ---------- a day's results ----------
 async function showDay(date, opts = {}) {
@@ -590,7 +683,7 @@ async function showDay(date, opts = {}) {
       <div class="map" id="m${r.idx}"></div>
       <div class="small" style="margin-top:8px">${d.guesses.filter((g) => g.idx === r.idx).sort((a, b) => b.points - a.points || a.seconds - b.seconds)
         .map((g) => `<div class="row between c${g.color}" style="padding:3px 0"><span class="row" style="gap:6px"><span class="dot"></span>${esc(g.name)}</span><span class="muted">${esc(fmtKm(g.distance_km))} · ${esc(fmtSecs(g.seconds))}</span><b>${fmtPts(g.points)}</b></div>`).join("")}
-        <a class="small" href="https://www.mapillary.com/app/?pKey=${encodeURIComponent(r.imageId)}" target="_blank" rel="noopener">Open this place on Mapillary</a></div>`).join("")}
+        ${placeLink(r)}</div>`).join("")}
     <div style="margin-top:22px">${d.nextOpen ? `<button class="btn primary big" id="next">Play challenge ${d.number + 1}</button>` : ""}<button class="btn big" id="home" style="margin-top:10px">Back</button></div>`;
   for (const r of d.rounds) resultMap($("#m" + r.idx), r, d.guesses.filter((g) => g.idx === r.idx && g.lat != null));
   $("#home").onclick = () => showHome();
