@@ -383,6 +383,7 @@ async function loadPhoto(r) {
 
 // Switches the viewer to a photo; done once Google has found it.
 function showPano(v, id) {
+  if (v.getStatus() === "OK" && v.getPano() === id) return; // already there: Google sends no event
   return new Promise((ok, fail) => {
     const l = v.addListener("status_changed", () => {
       const st = v.getStatus();
