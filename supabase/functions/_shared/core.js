@@ -52,6 +52,7 @@ async function route(req, env, url, path) {
   if (p === "/api/day" && m === "GET") return day(env, me, url.searchParams.get("date"));
   if (p === "/api/standings" && m === "GET") return standings(env, me);
   if (p === "/api/players" && m === "POST") return setPlayers(req, env, me);
+  if (p === "/api/delete-group" && m === "POST") return deleteGroup(env, me);
   throw new HttpError(404, "Not found");
 }
 
@@ -134,6 +135,16 @@ async function join(req, env) {
   await env.DB.prepare("INSERT INTO members (id,group_id,name,token,color,joined_date,created_at) VALUES (?,?,?,?,?,?,?)")
     .bind(rid(9), g.id, name, token, color, todayIn(g.tz), Date.now()).run();
   return json({ token });
+}
+
+// The creator can delete the whole session, for everyone: its places, guesses and players.
+// Everyone's links stop working; their phones drop the session next time they open the game.
+async function deleteGroup(env, me) {
+  if (me.id !== me.creator_id) throw new HttpError(403, "Only the person who started the session can delete it for everyone.");
+  const g = me.group_id;
+  for (const t of ["days", "guesses", "rounds", "members"]) await env.DB.prepare(`DELETE FROM ${t} WHERE group_id = ?`).bind(g).run();
+  await env.DB.prepare("DELETE FROM groups WHERE id = ?").bind(g).run();
+  return json({ deleted: true });
 }
 
 // The creator can change the number of players, e.g. when someone never joins.

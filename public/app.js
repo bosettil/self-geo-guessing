@@ -72,15 +72,21 @@ async function showSessions() {
   const states = await Promise.all(sessions.map((x) => api("state", undefined, x.token).catch((e) => ({ error: e }))));
   // drop sessions whose link no longer works
   states.forEach((st, i) => { if (st.error?.status === 401) sessions[i].dead = true; });
+  const gone = sessions.filter((x) => x.dead && x.name).map((x) => `"${x.name}"`);
+  if (gone.length) toast(`${gone.join(", ")} ${gone.length === 1 ? "was" : "were"} deleted by the person who started ${gone.length === 1 ? "it" : "them"}.`, 4000);
   const live = sessions.map((x, i) => ({ ...x, st: states[i] })).filter((x) => !x.dead);
   sessions = sessions.filter((x) => !x.dead);
   live.forEach((x) => { if (x.st.group) { x.name = x.st.group.name; sessions.find((y) => y.token === x.token).name = x.name; } });
   saveSessions();
   const order = (x) => (!x.st.current ? 2 : x.st.current.mine === "todo" ? 0 : 1); // your turn first
   live.sort((a, b) => order(a) - order(b));
-  const card = (x) => editing
-    ? `<div class="card row between"><div><h3>${esc(x.st.group?.name || x.name || "Session")}</h3><p class="small muted" style="margin:0">${esc((x.st.members || []).map((m) => m.name).join(", "))}</p></div><button class="btn danger" data-remove="${esc(x.token)}">Delete</button></div>`
-    : cardView(x);
+  const card = (x) => {
+    if (!editing) return cardView(x);
+    const forAll = x.st.me?.creator;
+    return `<div class="card"><div class="row between"><div><h3>${esc(x.st.group?.name || x.name || "Session")}</h3><p class="small muted" style="margin:0">${esc((x.st.members || []).map((m) => m.name).join(", "))}</p></div>
+      <button class="btn danger" data-remove="${esc(x.token)}" data-all="${forAll ? 1 : ""}">${forAll ? "Delete for everyone" : "Remove from my phone"}</button></div>
+      ${forAll ? `<p class="small muted" style="margin:8px 0 0">You started it, so deleting it removes it for all players.</p>` : `<p class="small muted" style="margin:8px 0 0">Only ${esc(x.st.members?.[0]?.name || "whoever started it")} can delete it for everyone.</p>`}</div>`;
+  };
   const cardView = (x) => {
     if (!x.st.group) return `<div class="card"><h3>${esc(x.name || "Session")}</h3><p class="muted small">Couldn't load it right now.</p></div>`;
     const st = x.st, c = st.current;
@@ -102,9 +108,16 @@ async function showSessions() {
   $("#new").onclick = () => showNewSession(false);
   $("#edit")?.addEventListener("click", () => { editing = !editing; showSessions(); });
   for (const b of app.querySelectorAll("[data-token]")) b.onclick = () => openSession(b.dataset.token);
-  for (const b of app.querySelectorAll("[data-remove]")) b.onclick = () => {
+  for (const b of app.querySelectorAll("[data-remove]")) b.onclick = async () => {
     const x = live.find((y) => y.token === b.dataset.remove);
-    if (!confirm(`Delete "${x?.name || "this session"}" from this phone?\n\nThe other players can keep playing it. To get it back later, you'd need your personal link for it.`)) return;
+    const name = x?.st.group?.name || x?.name || "this session";
+    if (b.dataset.all) {
+      if (!confirm(`Delete "${name}" for everyone?\n\nAll its places, scores and players are deleted, and nobody can play it any more. This can't be undone.`)) return;
+      b.disabled = true;
+      try { await api("delete-group", {}, x.token); }
+      catch (e) { if (e.status !== 401) { toast(e.message); b.disabled = false; return; } }
+      toast(`"${name}" was deleted for everyone.`);
+    } else if (!confirm(`Remove "${name}" from this phone?\n\nThe other players can keep playing it. To get it back later, you'd need your personal link for it.`)) return;
     sessions = sessions.filter((y) => y.token !== b.dataset.remove);
     saveSessions();
     if (!sessions.length) editing = false;
