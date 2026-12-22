@@ -10,7 +10,14 @@ const MIN_PLAYERS = 2;
 const MAX_PLAYERS = 8;
 const SCALE_KM = 2000;       // points = 1000 * e^(-d / s)
 const PERFECT_KM = 20;       // 1% of s: full 1,000 points
-const MAX_FETCHES = 30;      // Mapillary calls per request (Workers free plan allows 50 subrequests)
+const MAX_FETCHES = 90;      // Street View lookups per request (these lookups are free at Google)
+const FIND_RADIUS_M = 100;   // a random point counts only if Street View has a photo this close
+
+// Google's free allowance per calendar month (Pacific time). The game pauses itself at 90% of
+// either one, so it never reaches the part that costs money. Check the numbers if Google changes them:
+// https://developers.google.com/maps/billing-and-pricing/pricing
+const FREE_PER_MONTH = { pano: 5_000, map: 10_000 }; // Dynamic Street View, Dynamic Maps
+const STOP_AT = 0.9;
 
 const CORS = {
   "access-control-allow-origin": "*",
@@ -47,6 +54,7 @@ async function route(req, env, url, path) {
   const me = await auth(req, env);
   if (p === "/api/state" && m === "GET") return state(env, me);
   if (p === "/api/play" && m === "POST") return play(env, me);
+  if (p === "/api/google" && m === "POST") return googleLoad(req, env);
   if (p === "/api/start" && m === "POST") return start(req, env, me);
   if (p === "/api/guess" && m === "POST") return guess(req, env, me);
   if (p === "/api/day" && m === "GET") return day(env, me, url.searchParams.get("date"));
@@ -196,10 +204,33 @@ async function state(env, me) {
     members: g.members.map((m) => ({ name: m.name, color: m.color })),
     current: challengeInfo(me, g, g.current),
     history: g.revealed.slice().reverse().map((k) => challengeInfo(me, g, k)),
-    mapillaryToken: env.MAPILLARY_TOKEN || "mock",
+    mock: isMock(env),
     rounds: ROUNDS,
     roundSeconds: ROUND_MS / 1000,
   });
+}
+
+// ---------- Google's free allowance ----------
+// The page asks here before it creates a Street View viewer or a map, the two things Google charges
+// for. Each one is counted; near the end of the free allowance the answer is no and the game pauses
+// until the next month. The Google key is only handed out together with a yes.
+async function googleLoad(req, env) {
+  const b = await body(req);
+  const month = todayIn("America/Los_Angeles").slice(0, 7);
+  for (const kind of ["pano", "map"]) {
+    if (!b[kind]) continue;
+    // Count and check in one step, so players loading at the same moment can't slip past the limit.
+    const row = await env.DB.prepare(
+      `INSERT INTO google_loads (month, kind, n) VALUES (?, ?, 1)
+       ON CONFLICT (month, kind) DO UPDATE SET n = google_loads.n + 1 WHERE google_loads.n < ? RETURNING n`
+    ).bind(month, kind, Math.floor(FREE_PER_MONTH[kind] * STOP_AT)).first();
+    if (!row) {
+      const [y, mo] = month.split("-").map(Number);
+      const back = new Date(Date.UTC(y, mo, 1)).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+      throw new HttpError(429, `The game is paused until ${back}: this month's free Google ${kind === "pano" ? "Street View" : "Maps"} allowance is almost used up.`);
+    }
+  }
+  return json({ key: isMock(env) ? "" : env.GOOGLE_MAPS_BROWSER_KEY });
 }
 
 // ---------- playing ----------
@@ -224,15 +255,16 @@ async function play(env, me) {
       timedOut.push(idx + 1);
       continue;
     }
+    const imageId = await currentPano(env, rounds[idx]);
     return json({
       date,
       number: Number(date),
       idx,
-      imageId: rounds[idx].image_id,
+      imageId,
       startedAt: row ? row.started_at : null,
       remainingMs: row ? Math.max(0, ROUND_MS - (Date.now() - row.started_at)) : ROUND_MS,
       timedOut,
-      mock: rounds[idx].image_id.startsWith("mock:"),
+      mock: imageId.startsWith("mock:"),
     });
   }
   return json({ caughtUp: true, timedOut });
@@ -345,55 +377,101 @@ async function standings(env, me) {
 }
 
 // ---------- the picker ----------
-// Picks 5 random 360° Mapillary panoramas for a challenge, from 5 different countries, and keeps
-// them in D1. Runs the first time anyone in the group needs the day; if Mapillary is slow
-// to find coverage, it saves what it has and the page asks again.
+// Without both Google keys the game runs on placeholder pictures (local testing).
+const isMock = (env) => !env.GOOGLE_MAPS_SERVER_KEY || !env.GOOGLE_MAPS_BROWSER_KEY;
+const PANO = "gsv:"; // image ids of Google Street View photos; ids without it are old Mapillary photos
+
+// Picks 5 random Street View places for a challenge, from 5 different countries, and keeps them in
+// the database. Runs the first time anyone in the session needs the challenge; if it takes long to
+// find coverage, it saves what it has and the page asks again.
 async function ensureDay(env, me, date) {
   const load = async () =>
     (await env.DB.prepare("SELECT * FROM rounds WHERE group_id=? AND date=? ORDER BY idx").bind(me.group_id, date).all()).results;
   let rounds = await load();
-  if (rounds.length >= ROUNDS) return rounds;
   const used = new Set(rounds.map((r) => r.country));
-  const mock = !env.MAPILLARY_TOKEN || env.MAPILLARY_TOKEN === "mock";
-  let fetches = 0;
-  while (rounds.length < ROUNDS && fetches < MAX_FETCHES) {
-    const pool = PLACES.filter((p) => !used.has(p[1]));
-    if (!pool.length) break;
-    const [name, country, lat0, lng0] = pool[Math.floor(Math.random() * pool.length)];
-    let found = null;
-    for (let tries = 0; tries < 3 && !found && fetches < MAX_FETCHES; tries++) {
-      const lat = lat0 + (Math.random() - 0.5) * (tries === 0 ? 0.1 : 0.4); // first look near the centre, then wider
-      const lng = lng0 + ((Math.random() - 0.5) * (tries === 0 ? 0.1 : 0.4)) / Math.max(0.2, Math.cos((lat0 * Math.PI) / 180));
-      if (mock) { found = { id: `mock:${name}`, lat, lng }; break; }
-      fetches++;
-      found = await findPano(env.MAPILLARY_TOKEN, lat, lng);
-    }
-    if (!found) { used.add(country); continue; } // no coverage there today; try another country
-    const km = haversineKm(lat0, lng0, found.lat, found.lng);
-    const place = km < 8 ? `${name}, ${country}` : `${Math.round(km)} km from ${name}, ${country}`;
-    const idx = rounds.length;
+  const budget = { left: MAX_FETCHES };
+  while (rounds.length < ROUNDS) {
+    const p = await pickPlace(env, used, budget);
+    if (!p) break;
     await env.DB.prepare("INSERT INTO rounds (group_id,date,idx,image_id,lat,lng,place,country) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-      .bind(me.group_id, date, idx, found.id, found.lat, found.lng, place, country).run();
+      .bind(me.group_id, date, rounds.length, p.id, p.lat, p.lng, p.place, p.country).run();
     rounds = await load(); // another player may have filled it at the same moment
     rounds.forEach((r) => used.add(r.country));
   }
   return rounds;
 }
 
-async function findPano(token, lat, lng) {
-  const h = 0.049; // the search box must stay under 0.01 square degrees
-  const bbox = [lng - h, lat - h, lng + h, lat + h].map((v) => v.toFixed(5)).join(",");
-  const url = `https://graph.mapillary.com/images?is_pano=true&limit=40&fields=id,computed_geometry,geometry,captured_at&bbox=${bbox}`;
-  let data;
+// One random place in a country that isn't in `used` yet, or null when the budget runs out.
+async function pickPlace(env, used, budget) {
+  while (budget.left > 0) {
+    const pool = PLACES.filter((p) => !used.has(p[1]));
+    if (!pool.length) return null;
+    const [name, country, lat0, lng0] = pool[Math.floor(Math.random() * pool.length)];
+    const near = (size) => ({
+      lat: lat0 + (Math.random() - 0.5) * size,
+      lng: lng0 + ((Math.random() - 0.5) * size) / Math.max(0.2, Math.cos((lat0 * Math.PI) / 180)),
+    });
+    let found = null;
+    for (const size of [0.1, 0.1, 0.4]) { // first look near the centre, then wider
+      if (isMock(env)) { found = { id: `mock:${name}`, ...near(size) }; break; }
+      const points = Array.from({ length: Math.min(6, budget.left) }, () => near(size));
+      budget.left -= points.length;
+      const panos = await Promise.all(points.map((p) => findPano(env, p.lat, p.lng, FIND_RADIUS_M).catch(() => null)));
+      const hit = panos.findIndex((x) => x?.google); // Google's own photos, so players can walk around
+      if (hit >= 0) { found = { id: panos[hit].id, ...points[hit] }; break; }
+    }
+    if (!found) { used.add(country); continue; } // no coverage there; try another country
+    const km = haversineKm(lat0, lng0, found.lat, found.lng);
+    // The answer is our own random point, at most 100 m from the photo: Google's terms allow
+    // keeping photo ids, but not the coordinates Google returns.
+    return { ...found, country, place: km < 8 ? `${name}, ${country}` : `${Math.round(km)} km from ${name}, ${country}` };
+  }
+  return null;
+}
+
+// The photo to show for a round. Google's photo ids can change over time, and challenges opened
+// before the move to Google hold Mapillary ids: both get the nearest Street View photo instead.
+// The answer stays the same, so guesses already made stay fair.
+async function currentPano(env, round) {
+  const id = round.image_id;
+  if (isMock(env) || id.startsWith("mock:")) return id;
   try {
-    const res = await fetch(url, { headers: { authorization: `OAuth ${token}` } });
-    if (!res.ok) { console.log("mapillary", res.status, await res.text()); return null; }
-    data = (await res.json()).data || [];
-  } catch (e) { console.log("mapillary error", e); return null; }
-  const withPos = data.filter((d) => (d.computed_geometry || d.geometry)?.coordinates);
-  if (!withPos.length) return null;
-  const recent = withPos.filter((d) => d.captured_at > Date.parse("2016-01-01")); // skip very old shots when we can
-  const pick = (recent.length ? recent : withPos)[Math.floor(Math.random() * (recent.length || withPos.length))];
-  const [plng, plat] = (pick.computed_geometry || pick.geometry).coordinates;
-  return { id: String(pick.id), lat: plat, lng: plng };
+    if (id.startsWith(PANO) && (await streetView(env, { pano: id.slice(PANO.length) }))) return id;
+    let next = null;
+    for (const radius of [FIND_RADIUS_M, 1000, 10_000, 50_000]) {
+      next = await findPano(env, round.lat, round.lng, radius);
+      if (next) break;
+    }
+    if (next) return replaceRound(env, round, { ...round, id: next.id });
+    // Nothing within 50 km (rare): a new place for whoever still has to play this round.
+    const { results } = await env.DB.prepare("SELECT country FROM rounds WHERE group_id=? AND date=?").bind(round.group_id, round.date).all();
+    const p = await pickPlace(env, new Set(results.map((r) => r.country)), { left: MAX_FETCHES });
+    if (p) return replaceRound(env, round, p);
+  } catch (e) { console.error("street view", e.message); }
+  if (id.startsWith(PANO)) return id; // Google didn't answer the check: the photo most likely still works
+  throw new HttpError(503, "Couldn't reach Street View right now. Try again in a minute.");
+}
+
+async function replaceRound(env, round, p) {
+  await env.DB.prepare("UPDATE rounds SET image_id=?, lat=?, lng=?, place=?, country=? WHERE group_id=? AND date=? AND idx=? AND image_id=?")
+    .bind(p.id, p.lat, p.lng, p.place, p.country, round.group_id, round.date, round.idx, round.image_id).run();
+  // if another player got here first, everyone uses theirs
+  const row = await env.DB.prepare("SELECT image_id FROM rounds WHERE group_id=? AND date=? AND idx=?").bind(round.group_id, round.date, round.idx).first();
+  return row.image_id;
+}
+
+async function findPano(env, lat, lng, radius) {
+  const d = await streetView(env, { location: `${lat.toFixed(6)},${lng.toFixed(6)}`, radius: String(radius), source: "outdoor" });
+  return d && { id: PANO + d.pano_id, google: /google/i.test(d.copyright || "") };
+}
+
+// Street View metadata lookup. Free and unlimited. Null when there is no photo; throws when Google refuses.
+async function streetView(env, params) {
+  const q = new URLSearchParams({ ...params, key: env.GOOGLE_MAPS_SERVER_KEY });
+  const res = await fetch("https://maps.googleapis.com/maps/api/streetview/metadata?" + q);
+  const d = await res.json();
+  if (d.status === "OK") return d;
+  if (d.status === "ZERO_RESULTS" || d.status === "NOT_FOUND") return null;
+  console.log("street view", d.status, d.error_message || "");
+  throw new Error(d.status);
 }

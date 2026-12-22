@@ -10,10 +10,6 @@
     "supabase": "^2.122.1",
     "wrangler": "^4.176.0"
   },
-  "dependencies": {
-    "leaflet": "^1.9.4",
-    "mapillary-js": "^4.1.2"
-  },
   "private": true,
   "type": "module"
 }

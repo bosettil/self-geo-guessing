@@ -26,5 +26,9 @@ Deno.serve((req) => {
   const { pathname } = new URL(req.url);
   const at = pathname.indexOf("/api");
   const path = at >= 0 ? pathname.slice(at + 4) : pathname;
-  return handleApi(req, { DB, MAPILLARY_TOKEN: Deno.env.get("MAPILLARY_TOKEN") }, path);
+  return handleApi(req, {
+    DB,
+    GOOGLE_MAPS_SERVER_KEY: Deno.env.get("GOOGLE_MAPS_SERVER_KEY"),
+    GOOGLE_MAPS_BROWSER_KEY: Deno.env.get("GOOGLE_MAPS_BROWSER_KEY"),
+  }, path);
 });

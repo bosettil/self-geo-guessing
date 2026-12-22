@@ -1,7 +1,7 @@
-// Seed places for the daily picker: [name, country, lat, lng].
-// The picker jitters around each seed and asks Mapillary for 360° panoramas
-// nearby, so these only need to be roughly right. Spread over every continent;
-// weighted a little toward places where Mapillary has 360° coverage.
+// Seed places for the picker: [name, country, lat, lng].
+// The picker takes random points around each seed and asks Google for Street View photos
+// nearby, so these only need to be roughly right. Spread over every continent; places
+// without Street View are skipped when the picker finds nothing there.
 export const PLACES = [
   // Europe
   ["Reykjavík", "Iceland", 64.146, -21.94], ["Akureyri", "Iceland", 65.68, -18.09],
